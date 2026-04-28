@@ -1,8 +1,8 @@
 # Project name
 project(HEXITEC)
 
-# Require CMake version >=2.8
-cmake_minimum_required(VERSION 2.8)
+# Require CMake version >=2.8.12
+cmake_minimum_required(VERSION 2.8.12)
 
 # Set output directories
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
@@ -28,6 +28,12 @@ set(TEST_DIR ${HEXITEC_SOURCE_DIR}/test)
 # directories of additional CMake modules (ie. MacroOutOfSourceBuild.cmake):
 set(CMAKE_MODULE_PATH ${HEXITEC_SOURCE_DIR}/cmake ${CMAKE_MODULE_PATH})
 
+# If the odin-data root installation directory has been specified add the cmake path to allow
+# installed cmake finders to be used
+if (DEFINED ODINDATA_ROOT_DIR)
+        set(CMAKE_MODULE_PATH ${ODINDATA_ROOT_DIR}/cmake ${CMAKE_MODULE_PATH})
+endif()
+
 # Allow macOS shared (dynamic) libraries to link with undefined symbols
 if (APPLE)
 	message("Allowing undefined symbols in macOS shared library linking")
@@ -41,13 +47,9 @@ find_package( Boost 1.41.0
 find_package(LOG4CXX 0.10.0 REQUIRED)
 find_package(ZEROMQ 3.2.4 REQUIRED)
 find_package(ODINDATA REQUIRED)
-find_package(HDF5 1.8.14 COMPONENTS C HL)
+find_package(Kafka)
+find_package(Flatbuffers)
 
-if (HDF5_FOUND)
-  message(STATUS "HDF5 include files:  " ${HDF5_INCLUDE_DIRS})
-  message(STATUS "HDF5 libs:           " ${HDF5_LIBRARIES} ${HDF5_HL_LIBRARIES})
-  message(STATUS "HDF5 defs:           " ${HDF5_DEFINITIONS})
-ENDIF(HDF5_FOUND)
 
 # Check if Boost version has placeholders and set definition accordingly
 message("\nChecking Boost version placeholder support")
