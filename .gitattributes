@@ -1,0 +1,10 @@
+# Normalise text files to LF line endings in the repository
+* text=auto eol=lf
+
+# Large calibration maps: kept as committed (CRLF) to avoid a 540k-line diff
+data/config/*.txt          -text
+deploy/*/data/*.txt        -text
+
+# Nikon CT metadata / vendor files: keep byte-identical
+control/XTH_meta_test/**   -text
+*.min.css                  -text
