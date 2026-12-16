@@ -62,6 +62,8 @@ namespace FrameProcessor
       static const std::string CONFIG_RESET_FRAME_NUMBER;
       /** Configuration constant for frames per trigger */
       static const std::string CONFIG_FRAMES_PER_TRIGGER;
+      /** Configuration constant for storing frame timestamps */
+      static const std::string CONFIG_STORE_FRAME_TIMESTAMPS;
 
       void process_lost_packets(boost::shared_ptr<Frame>& frame);
       void process_frame(boost::shared_ptr<Frame> frame);
@@ -101,6 +103,7 @@ namespace FrameProcessor
       int frames_per_trigger_;
       long long last_frame_number_;
       // Arrays to hold timestamps of frames per trigger
+      bool store_frame_timestamps_;
       rapidjson::Value sec_array_;
       rapidjson::Value::AllocatorType sec_allocator_;
       rapidjson::Value nano_array_;

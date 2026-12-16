@@ -14,13 +14,15 @@ namespace FrameProcessor
   const std::string HexitecReorderPlugin::CONFIG_DROPPED_PACKETS     = "packets_lost";
   const std::string HexitecReorderPlugin::CONFIG_SENSORS_LAYOUT      = "sensors_layout";
   const std::string HexitecReorderPlugin::CONFIG_FRAMES_PER_TRIGGER  = "frames_per_trigger";
+  const std::string HexitecReorderPlugin::CONFIG_STORE_FRAME_TIMESTAMPS = "store_frame_timestamps";
 
   /**
    * The constructor sets up logging used within the class.
    */
   HexitecReorderPlugin::HexitecReorderPlugin() :
       frames_per_trigger_(3),
-      packets_lost_(0)
+      packets_lost_(0),
+      store_frame_timestamps_(false)
   {
     // Setup logging for the class
     logger_ = Logger::getLogger("FP.HexitecReorderPlugin");
@@ -99,6 +101,12 @@ namespace FrameProcessor
       LOG4CXX_DEBUG_LEVEL(2, logger_, "Frames per trigger set to " << frames_per_trigger_);
     }
 
+    if (config.has_param(HexitecReorderPlugin::CONFIG_STORE_FRAME_TIMESTAMPS))
+    {
+      store_frame_timestamps_ = config.get_param<bool>(HexitecReorderPlugin::CONFIG_STORE_FRAME_TIMESTAMPS);
+      LOG4CXX_DEBUG_LEVEL(2, logger_, "Store frame timestamp set to " << store_frame_timestamps_);
+    }
+
   }
 
   void HexitecReorderPlugin::requestConfiguration(OdinData::IpcMessage& reply)
@@ -108,6 +116,7 @@ namespace FrameProcessor
     reply.set_param(base_str + HexitecReorderPlugin::CONFIG_SENSORS_LAYOUT, sensors_layout_str_);
     reply.set_param(base_str + HexitecReorderPlugin::CONFIG_DROPPED_PACKETS, packets_lost_);
     reply.set_param(base_str + HexitecReorderPlugin::CONFIG_FRAMES_PER_TRIGGER, frames_per_trigger_);
+    reply.set_param(base_str + HexitecReorderPlugin::CONFIG_STORE_FRAME_TIMESTAMPS, store_frame_timestamps_);
   }
 
   /**
@@ -122,8 +131,11 @@ namespace FrameProcessor
     status.set_param(get_name() + "/sensors_layout", sensors_layout_str_);
     status.set_param(get_name() + "/packets_lost", packets_lost_);
     status.set_param(get_name() + "/frames_per_trigger", frames_per_trigger_);
-    status.set_param(get_name() + "/nsec_array", nano_array_);
-    status.set_param(get_name() + "/sec_array", sec_array_);
+    if (store_frame_timestamps_)
+    {
+      status.set_param(get_name() + "/nsec_array", nano_array_);
+      status.set_param(get_name() + "/sec_array", sec_array_);
+    }
   }
 
   /**
@@ -186,21 +198,25 @@ namespace FrameProcessor
       << " arrived at Secs: " << hdr_ptr->frame_start_time.tv_sec
       << ", Nanosecs: " << hdr_ptr->frame_start_time.tv_nsec);
 
-    // Start of new acquisition if this frame number < last frame number
-    // BUT occasionally the odd frame arrives out of sequence when 5 frames/trigger
-    // i.e. frames sequence: 50, 51, 53, 52, 54
-    if (frame->get_frame_number() < (last_frame_number_ - 2))
+    if (store_frame_timestamps_)
     {
-      LOG4CXX_DEBUG_LEVEL(1, logger_, "Start of acquisition detected.");
-      sec_array_.Clear();
-      nano_array_.Clear();
-    }
 
-    last_frame_number_ = frame->get_frame_number();
-    if (frame->get_frame_number() % frames_per_trigger_ == 0)
-    {
-      sec_array_.PushBack(hdr_ptr->frame_start_time.tv_sec, sec_allocator_);
-      nano_array_.PushBack(hdr_ptr->frame_start_time.tv_nsec, nano_allocator_);
+      // Start of new acquisition if this frame number < last frame number
+      // BUT occasionally the odd frame arrives out of sequence when 5 frames/trigger
+      // i.e. frames sequence: 50, 51, 53, 52, 54
+      if (frame->get_frame_number() < (last_frame_number_ - 2))
+      {
+        LOG4CXX_DEBUG_LEVEL(1, logger_, "Start of acquisition detected.");
+        sec_array_.Clear();
+        nano_array_.Clear();
+      }
+
+      last_frame_number_ = frame->get_frame_number();
+      if (frame->get_frame_number() % frames_per_trigger_ == 0)
+      {
+        sec_array_.PushBack(hdr_ptr->frame_start_time.tv_sec, sec_allocator_);
+        nano_array_.PushBack(hdr_ptr->frame_start_time.tv_nsec, nano_allocator_);
+      }
     }
 
     // Determine the size of the output reordered image
