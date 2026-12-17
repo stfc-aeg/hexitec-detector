@@ -77,6 +77,9 @@ class HexitecFem():
 
         self.farm_mode_prepared = False
         self.farm_mode_file = self.control_config_path + config.get("farm_mode", None)
+        # EPAC triggered mode: longest wait (s) for firmware to process the dummy trigger
+        self.dummy_trigger_timeout = float(config.get("dummy_trigger_timeout", 5.0))
+        self.dummy_trigger_deadline = 0
 
         self.number_frames = 10
 
@@ -1075,6 +1078,7 @@ class HexitecFem():
             if (self.parent.operating_mode == "EPAC") and self.triggering_mode == "triggered":
                 self.set_bit(HEX_REGISTERS.HEXITEC_2X6_HEXITEC_CTRL, "HEXITEC_ACQ_TRIGGER_INIT")
                 self.reset_bit(HEX_REGISTERS.HEXITEC_2X6_HEXITEC_CTRL, "HEXITEC_ACQ_TRIGGER_INIT")
+                self.dummy_trigger_deadline = time.monotonic() + self.dummy_trigger_timeout
                 IOLoop.instance().call_later(0.2, self.acquire_data_await_dummy_trigger_processed)
             else:
                 # Untriggered mode, don't need handle dummy trigger
@@ -1087,8 +1091,17 @@ class HexitecFem():
             raise ParameterTreeError(error) from None
 
     def acquire_data_await_dummy_trigger_processed(self):
-        """Wait until dummy trigger has been processed, before starting data acquisition."""
+        """Wait until dummy trigger has been processed, before starting data acquisition.
+
+        Polls until the firmware reports the dummy trigger processed, the user cancels the
+        acquisition, or dummy_trigger_timeout expires. Runs as an IOLoop callback, so any
+        failure is flagged and hardware_busy cleared here, rather than left set.
+        """
         try:
+            if self.cancel_acquisition:
+                logging.debug("Acquire cancelled while awaiting dummy trigger")
+                self.acquire_data_completed()
+                return
             # Check whether dummy trigger has been processed
             status = \
                 self.x10g_rdma.udp_rdma_read(
@@ -1097,18 +1110,38 @@ class HexitecFem():
             trigger_processed = rdma.decode_field(HEX_REGISTERS.HEXITEC_2X6_HEXITEC_CTRL,
                                                   "HEXITEC_ACQ_FALSE_TRIGGER_DONE", status)
             # Register bit set (0x1) when dummy trigger processed, cleared otherwise
-            if (trigger_processed & 1) == 1:
-                # Dummy trigger processed, start acquisition
-                logging.debug("Dummy trigger processed, starting acquisition")
-                self.acquire_data_ready()
-            else:
+            if (trigger_processed & 1) != 1:
+                if time.monotonic() > self.dummy_trigger_deadline:
+                    raise HexitecFemError(
+                        f"Dummy trigger not processed within {self.dummy_trigger_timeout} s")
                 # Not yet processed
                 IOLoop.instance().call_later(0.1, self.acquire_data_await_dummy_trigger_processed)
-        except socket_error as e:
-            self.flag_error("Awaiting dummy trigger processing Error", str(e))
+                return
+        except Exception as e:
+            self._dummy_trigger_wait_failed(e)
+            return
+        # Dummy trigger processed, start acquisition (handles its own errors)
+        logging.debug("Dummy trigger processed, starting acquisition")
+        self.acquire_data_ready()
+
+    def _dummy_trigger_wait_failed(self, e):
+        """Abandon an acquisition whose dummy trigger wait failed or timed out."""
+        logging.exception("Awaiting dummy trigger processing failed")
+        self.flag_error("Awaiting dummy trigger processing Error", str(e))
+        if isinstance(e, socket_error):
             self.hardware_connected = False
-            self.hardware_busy = False
- 
+        else:
+            # Best effort, as the cancel path: abort and deassert data enable, so a trigger
+            # arriving later doesn't send frames with no acquisition in progress
+            try:
+                self.abort_data_acquisition(enable=True)
+                self.data_en(enable=False)
+                self.abort_data_acquisition(enable=False)
+            except Exception as abort_error:
+                logging.error("Couldn't abort after dummy trigger failure: %s", abort_error)
+        self.hardware_busy = False
+        self.parent.daq.in_progress = False
+
     def acquire_data_ready(self):
         """Acquisition can begin when data enable deasserted."""
         try:

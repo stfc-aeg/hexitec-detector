@@ -8,6 +8,7 @@ import asyncio
 import unittest
 import pytest
 import os
+import time
 
 from odin.adapters.parameter_tree import ParameterTreeError
 from hexitec.HexitecFem import HexitecFem, HexitecFemError
@@ -1197,17 +1198,119 @@ class TestFem(unittest.TestCase):
             self.test_fem.fem.x10g_rdma.udp_rdma_read = Mock()
             self.test_fem.fem.x10g_rdma.udp_rdma_read.side_effect = socket_error()
             self.test_fem.fem.acquire_data_ready = Mock()
+            self.test_fem.fem.hardware_busy = True
             self.test_fem.fem.acquire_data_await_dummy_trigger_processed()
             self.test_fem.fem.flag_error.assert_called_with(error, "")
+            assert self.test_fem.fem.hardware_busy is False
+            assert self.test_fem.fem.hardware_connected is False
+            # Fixture's VsrModule.__del__ reads via this mock at teardown; stop it raising
+            self.test_fem.fem.x10g_rdma.udp_rdma_read = Mock(return_value=[0])
 
     def test_acquire_data_await_dummy_trigger_processed_ongoing(self):
         """Test function handles firmware not yet processed dummy trigger."""
         self.test_fem.fem.x10g_rdma.udp_rdma_read = Mock()
         self.test_fem.fem.x10g_rdma.udp_rdma_read.return_value = [5]
+        self.test_fem.fem.dummy_trigger_deadline = time.monotonic() + 10
         with patch("hexitec.HexitecFem.IOLoop") as mock_loop:
             self.test_fem.fem.acquire_data_await_dummy_trigger_processed()
             i = mock_loop.instance()
             i.call_later.assert_called_with(0.1, self.test_fem.fem.acquire_data_await_dummy_trigger_processed)
+
+    def test_dummy_trigger_timeout_default_and_configurable(self):
+        """Test dummy trigger timeout defaults to 5 s, overridable from fem config."""
+        assert self.test_fem.fem.dummy_trigger_timeout == 5.0
+        config = {"farm_mode": "/some/config.json", "dummy_trigger_timeout": "2.5"}
+        with patch("hexitec.HexitecFem.RdmaUDP"):
+            fem = HexitecFem(self.test_fem.detector, config)
+        assert fem.dummy_trigger_timeout == 2.5
+
+    def test_acquire_data_prep_sets_dummy_trigger_deadline(self):
+        """Test EPAC triggered acquire_data_prep arms the dummy trigger deadline."""
+        fem = self.test_fem.fem
+        fem.frame_reset_to_zero = Mock()
+        fem.data_path_reset = Mock()
+        fem.set_nof_frames = Mock()
+        fem.data_en = Mock()
+        fem.set_bit = Mock()
+        fem.reset_bit = Mock()
+        fem.triggering_mode = "triggered"
+        fem.parent.operating_mode = "EPAC"
+        fem.dummy_trigger_timeout = 3.0
+        with patch("hexitec.HexitecFem.IOLoop"):
+            before = time.monotonic()
+            fem.acquire_data_prep()
+        assert before + 3.0 <= fem.dummy_trigger_deadline <= time.monotonic() + 3.0
+
+    def test_acquire_data_await_dummy_trigger_processed_times_out(self):
+        """Test a dummy trigger never processed flags error and clears busy (issue #100)."""
+        fem = self.test_fem.fem
+        fem.x10g_rdma.udp_rdma_read = Mock(return_value=[5])
+        fem.dummy_trigger_deadline = time.monotonic() - 1
+        fem.hardware_connected = True
+        fem.hardware_busy = True
+        fem.parent.daq.in_progress = True
+        fem.flag_error = Mock()
+        fem.data_en = Mock()
+        fem.abort_data_acquisition = Mock()
+        fem.acquire_data_ready = Mock()
+        with patch("hexitec.HexitecFem.IOLoop") as mock_loop:
+            fem.acquire_data_await_dummy_trigger_processed()
+            mock_loop.instance().call_later.assert_not_called()
+        error = "Awaiting dummy trigger processing Error"
+        fem.flag_error.assert_called_with(error, "Dummy trigger not processed within 5.0 s")
+        fem.data_en.assert_called_with(enable=False)
+        fem.abort_data_acquisition.assert_has_calls([call(enable=True), call(enable=False)])
+        fem.acquire_data_ready.assert_not_called()
+        assert fem.hardware_busy is False
+        assert fem.parent.daq.in_progress is False
+        assert fem.hardware_connected is True
+
+    def test_acquire_data_await_dummy_trigger_processed_cancelled(self):
+        """Test a cancelled acquisition stops polling and takes the cancel path."""
+        fem = self.test_fem.fem
+        fem.x10g_rdma.udp_rdma_read = Mock(return_value=[0])
+        fem.cancel_acquisition = True
+        fem.acquire_data_completed = Mock()
+        fem.acquire_data_ready = Mock()
+        with patch("hexitec.HexitecFem.IOLoop") as mock_loop:
+            fem.acquire_data_await_dummy_trigger_processed()
+            mock_loop.instance().call_later.assert_not_called()
+        fem.acquire_data_completed.assert_called_once()
+        fem.x10g_rdma.udp_rdma_read.assert_not_called()
+        fem.acquire_data_ready.assert_not_called()
+
+    def test_acquire_data_await_dummy_trigger_processed_cancel_clears_busy(self):
+        """Test the real cancel path clears hardware_busy while awaiting dummy trigger."""
+        fem = self.test_fem.fem
+        fem.cancel_acquisition = True
+        fem.hardware_busy = True
+        fem.abort_data_acquisition = Mock()
+        fem.data_en = Mock()
+        fem.data_path_reset = Mock()
+        with patch("hexitec.HexitecFem.IOLoop"), patch.object(fem, "vsr_list", []):
+            fem.acquire_data_await_dummy_trigger_processed()
+        assert fem.hardware_busy is False
+        assert fem.cancel_acquisition is False
+        fem.data_en.assert_called_with(enable=False)
+
+    def test_acquire_data_await_dummy_trigger_processed_handles_exception(self):
+        """Test a non-socket exception flags error and clears busy."""
+        fem = self.test_fem.fem
+        fem.x10g_rdma.udp_rdma_read = Mock(side_effect=KeyError("bad"))
+        fem.hardware_connected = True
+        fem.dummy_trigger_deadline = time.monotonic() + 10
+        fem.hardware_busy = True
+        fem.parent.daq.in_progress = True
+        fem.flag_error = Mock()
+        fem.abort_data_acquisition = Mock(side_effect=socket_error("down"))
+        with patch("hexitec.HexitecFem.IOLoop"):
+            fem.acquire_data_await_dummy_trigger_processed()
+        fem.flag_error.assert_called_with("Awaiting dummy trigger processing Error", "'bad'")
+        assert fem.hardware_busy is False
+        assert fem.parent.daq.in_progress is False
+        assert fem.hardware_connected is True
+        # Fixture's VsrModule.__del__ reads via this mock at teardown; stop it raising
+        fem.x10g_rdma.udp_rdma_read = Mock(return_value=[0])
 
     def test_acquire_data_ready(self):
         """Test function handles normal configuration."""
