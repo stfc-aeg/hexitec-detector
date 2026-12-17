@@ -209,6 +209,12 @@ class TestFem(unittest.TestCase):
         macs = fem.lookup_farm_target_macs(fem.farm_target_ip[1:])
         assert macs == fem.farm_target_mac[1:]
 
+    def test_format_farm_mode_lut(self):
+        """Test one lane's LUT is formatted as 'ip/mac:port' entries, in order."""
+        text = self.test_fem.fem.format_farm_mode_lut(
+            ["10.0.1.1", "10.0.1.2"], ["5c:6f:69:f8:6b:a0", "5c:6f:69:f8:57:d0"], [61649, 61650])
+        assert text == "10.0.1.1/5c:6f:69:f8:6b:a0:61649, 10.0.1.2/5c:6f:69:f8:57:d0:61650"
+
     def test_extract_entries_from_string(self):
         """Test extracting entries from space separated string."""
         test_string = "10.0.2.1,10.0.2.2,10.0.2.3"

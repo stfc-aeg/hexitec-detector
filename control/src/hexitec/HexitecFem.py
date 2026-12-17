@@ -505,6 +505,8 @@ class HexitecFem():
 
             lut_entries = len(ips1)
             self.farm_mode_targets = lut_entries * 2
+            logging.info("Farm mode LUT lane 1: %s", self.format_farm_mode_lut(ips1, macs1, ports1))
+            logging.info("Farm mode LUT lane 2: %s", self.format_farm_mode_lut(ips2, macs2, ports2))
 
             self.data_lane1.set_lut_mode_ip(ips1)
             self.data_lane2.set_lut_mode_ip(ips2)
@@ -551,6 +553,10 @@ class HexitecFem():
             raise HexitecFemError(f"Farm Mode: frame receiver address(es) {', '.join(missing)} "
                                   f"not in farm_target_ip")
         return macs
+
+    def format_farm_mode_lut(self, ips, macs, ports):
+        """Return one lane's LUT as text for the log, one 'ip/mac:port' per entry in order."""
+        return ", ".join(f"{ip}/{mac}:{port}" for ip, mac, port in zip(ips, macs, ports))
 
     def nxct_triggering_farm_mode_config(self, ip_addresses, macs, ports, frames_per_trigger):
         """Determine NXCT's Farm Mode configuration, triggered mode.
