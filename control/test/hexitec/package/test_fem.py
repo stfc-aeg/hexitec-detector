@@ -668,6 +668,7 @@ class TestFem(unittest.TestCase):
         self.test_fem.fem.flag_error.assert_called_once()
         call_args = self.test_fem.fem.flag_error.call_args
         assert "Not all VSR(s) enabled" in call_args[0]
+        assert self.test_fem.fem.hardware_busy is False
 
     def test_power_up_modules(self):
         """Test function works."""
@@ -708,10 +709,12 @@ class TestFem(unittest.TestCase):
         # self.test_fem.fem.broadcast_VSRs._get_status = Mock(return_value=status)
 
         self.test_fem.fem.flag_error = Mock()
+        self.test_fem.fem.hardware_busy = True
         self.test_fem.fem.power_up_modules()
         message = "Not all VSRs powered up"
         error = "{}".format(vsr_statuses)
         self.test_fem.fem.flag_error.assert_called_with(message, error)
+        assert self.test_fem.fem.hardware_busy is False
 
     def test_power_up_modules_flags_hvs_unpowered(self):
         self.test_fem.fem.connect = Mock()
@@ -727,10 +730,12 @@ class TestFem(unittest.TestCase):
         self.test_fem.fem.broadcast_VSRs.hv_enable = Mock(return_value=False)
 
         self.test_fem.fem.flag_error = Mock()
+        self.test_fem.fem.hardware_busy = True
         self.test_fem.fem.power_up_modules()
         message = "VSRs' HV didn't turn on"
         error = "{}".format(vsr_statuses)
         self.test_fem.fem.flag_error.assert_called_with(message, error)
+        assert self.test_fem.fem.hardware_busy is False
 
     def test_power_up_modules_flags_socket_error(self):
         """Test function will handle if not all of selected HVs are powered on."""

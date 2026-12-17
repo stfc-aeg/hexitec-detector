@@ -837,6 +837,9 @@ class Hexitec():
         """Wait until DAQ configured frameProcessor plugin chain(s)."""
         if (self.daq.busy_configuring_fps):
             IOLoop.instance().call_later(0.05, self.await_daq_configuring_fps)
+        elif (self.daq.fp_configuration_failed):
+            # Error already flagged by DAQ; don't acquire with a partial FP configuration
+            logging.error("FP configuration failed; acquisition not started")
         else:
             self.daq.prepare_daq(self.number_frames)
             # Wait for DAQ (i.e. file writer) to be enabled before FEM told to acquire data

@@ -1424,6 +1424,76 @@ class TestDAQ(unittest.TestCase):
 
         self.test_daq.daq.commit_configuration()
 
+        # Config generation failed: no longer busy, failure recorded, nothing scheduled
+        assert self.test_daq.daq.busy_configuring_fps is False
+        assert self.test_daq.daq.fp_configuration_failed is True
+        mock_ioloop_instance.return_value.call_later.assert_not_called()
+
+    @patch('hexitec.HexitecDAQ.GenerateConfigFiles')
+    @patch('hexitec.HexitecDAQ.IOLoop.instance')
+    def test_commit_configuration_leaves_busy_until_submitted(self, mock_ioloop_instance,
+                                                              mock_generate_config_files):
+        """Test busy flag stays set, and submit_configuration scheduled, on success."""
+        mock_generate_config_files.return_value.generate_config_files.return_value = \
+            ("store_config", "execute_config", "store_string", "execute_string")
+        mock_generate_config_files.return_value.generate_pixel_spectra_params.return_value = \
+            "ps_params"
+        self.test_daq.daq.param_tree = MagicMock()
+        self.test_daq.daq.param_tree.get.return_value = {}
+        self.test_daq.daq.adapters = {"fp": MagicMock(), "live_histogram": MagicMock()}
+        self.test_daq.daq.number_odin_instances = 1
+        self.test_daq.daq.fp_configuration_failed = True    # Left over from a previous failure
+
+        self.test_daq.daq.commit_configuration()
+
+        assert self.test_daq.daq.busy_configuring_fps is True
+        assert self.test_daq.daq.fp_configuration_failed is False
+        mock_ioloop_instance.return_value.call_later.assert_called_once_with(
+            0.04, self.test_daq.daq.submit_configuration)
+
+    @patch('hexitec.HexitecDAQ.GenerateConfigFiles')
+    @patch('hexitec.HexitecDAQ.IOLoop.instance')
+    def test_commit_configuration_clears_busy_on_exception(self, mock_ioloop_instance,
+                                                           mock_generate_config_files):
+        """Test an exception while sending config clears busy flag and propagates."""
+        self.test_daq.daq.param_tree = MagicMock()
+        self.test_daq.daq.param_tree.get.return_value = {}
+        fp = MagicMock()
+        fp.put.side_effect = RuntimeError("fp adapter gone")
+        self.test_daq.daq.adapters = {"fp": fp, "live_histogram": MagicMock()}
+
+        with pytest.raises(RuntimeError, match="fp adapter gone"):
+            self.test_daq.daq.commit_configuration()
+
+        assert self.test_daq.daq.busy_configuring_fps is False
+        assert self.test_daq.daq.fp_configuration_failed is True
+        mock_ioloop_instance.return_value.call_later.assert_not_called()
+
+    def test_submit_configuration_clears_busy_on_success(self):
+        """Test submit_configuration clears busy flag when it completes."""
+        with patch("hexitec.HexitecDAQ.IOLoop"):
+            self.test_daq.daq.param_tree.tree.get = Mock(return_value={})
+            self.test_daq.daq.busy_configuring_fps = True
+
+            self.test_daq.daq.submit_configuration()
+
+        assert self.test_daq.daq.busy_configuring_fps is False
+        assert self.test_daq.daq.fp_configuration_failed is False
+
+    def test_submit_configuration_clears_busy_on_exception(self):
+        """Test submit_configuration clears busy flag, flags error, if sending fails."""
+        with patch("hexitec.HexitecDAQ.IOLoop"):
+            self.test_daq.daq.param_tree.tree.get = Mock(side_effect=RuntimeError("bad tree"))
+            self.test_daq.daq.parent.fem.flag_error = Mock()
+            self.test_daq.daq.busy_configuring_fps = True
+
+            self.test_daq.daq.submit_configuration()
+
+        assert self.test_daq.daq.busy_configuring_fps is False
+        assert self.test_daq.daq.fp_configuration_failed is True
+        self.test_daq.daq.parent.fem.flag_error.assert_called_once_with(
+            "Submitting FP configuration failed", "bad tree")
+
     def test_submit_configuration_hdf_branch(self):
         """Test function handles sample parameter tree ok."""
         # Mock using single entry parameter tree (i.e. dictionary)

@@ -844,7 +844,7 @@ class HexitecFem():
             self.hardware_connected = False
             self.hardware_busy = False
             raise ParameterTreeError(f"Connection Error: {e}")
-        except socket.error as e:
+        except socket_error as e:
             self.flag_error("Connection Socket Error", str(e))
             self._set_status_message("Is the camera powered?")
             self.hardware_connected = False
@@ -872,6 +872,7 @@ class HexitecFem():
                 message = "Not all VSRs powered up"
                 error = "{}".format(vsr_statuses)
                 self.flag_error(message, error)
+                self.hardware_busy = False
                 return
 
             # Switch HV (Power Board) on
@@ -883,6 +884,7 @@ class HexitecFem():
                 message = "VSRs' HV didn't turn on"
                 error = "{}".format(hv_statuses)
                 self.flag_error(message, error)
+                self.hardware_busy = False
                 return
             powering_delay = 10
             logging.debug("VSRs enabled; Waiting {} seconds".format(powering_delay))
@@ -913,6 +915,7 @@ class HexitecFem():
                     message = "Not all VSR(s) enabled"
                     error = "{}".format(vsr_statuses)
                     self.flag_error(message, error)
+                    self.hardware_busy = False
                     return
                 powering_delay = 10
                 self._set_status_message("Waiting {} seconds (VSRs booting, after re-enabling)".format(powering_delay))

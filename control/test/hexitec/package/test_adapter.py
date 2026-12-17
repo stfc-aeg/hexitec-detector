@@ -975,6 +975,7 @@ class TestDetector(unittest.TestCase):
             in_progress=False
         )
         self.test_adapter.detector.daq.busy_configuring_fps = False
+        self.test_adapter.detector.daq.fp_configuration_failed = False
         number_frames = 10
         self.test_adapter.detector.number_frames = number_frames
 
@@ -986,6 +987,20 @@ class TestDetector(unittest.TestCase):
 
         self.test_adapter.detector.daq.prepare_daq.assert_called_with(number_frames)
         assert self.test_adapter.detector.daq.in_error is False
+
+    def test_await_daq_configuring_fps_stops_if_configuration_failed(self):
+        """Test function doesn't start acquisition if FP configuration failed."""
+        self.test_adapter.detector.adapters = self.test_adapter.adapters
+        self.test_adapter.detector.daq.busy_configuring_fps = False
+        self.test_adapter.detector.daq.fp_configuration_failed = True
+
+        with patch("hexitec.adapter.IOLoop") as mock_loop:
+            self.test_adapter.detector.await_daq_configuring_fps()
+            instance = mock_loop.instance()
+            instance.add_callback.assert_not_called()
+            instance.call_later.assert_not_called()
+
+        self.test_adapter.detector.daq.prepare_daq.assert_not_called()
 
     def test_detector_start_acquisition_handles_interlocked(self):
         """Test function prevents acquisition when interlocked."""

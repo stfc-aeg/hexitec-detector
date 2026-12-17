@@ -156,6 +156,7 @@ class HexitecDAQ():
         self.hdf_is_reset = False
         # Flag telling adapter when daq busy configuring FP plugin chain(s) (less hdf plugin)
         self.busy_configuring_fps = False
+        self.fp_configuration_failed = False
 
         # Diagnostics
         self.daq_start_time = "0"
@@ -1185,8 +1186,32 @@ class HexitecDAQ():
         self.update_fp_configuration = True
 
     def commit_configuration(self):
-        """Generate and sends the FP config files."""
+        """Generate and send the FP config files.
+
+        busy_configuring_fps stays set until submit_configuration() (scheduled at the end of
+        _send_configuration()) has run. On any failure it is cleared and fp_configuration_failed
+        is set, so that callers polling busy_configuring_fps stop waiting.
+        """
         self.busy_configuring_fps = True
+        self.fp_configuration_failed = False
+        try:
+            scheduled = self._send_configuration()
+        except Exception:
+            self._fp_configuration_aborted()
+            raise
+        if not scheduled:
+            self._fp_configuration_aborted()
+
+    def _fp_configuration_aborted(self):
+        """Mark FP configuration as finished, unsuccessfully."""
+        self.fp_configuration_failed = True
+        self.busy_configuring_fps = False
+
+    def _send_configuration(self):
+        """Send plugin chain and dataset configuration to the FP(s).
+
+        Return True once submit_configuration() is scheduled, False if config generation failed.
+        """
         # Generate JSON config file determining which plugins, the order to chain them, etc
         parameter_tree = self.param_tree.get('')
 
@@ -1238,7 +1263,7 @@ class HexitecDAQ():
                     self.gcf.generate_config_files(index)
             except Exception as e:
                 self.parent.fem.flag_error(e)
-                return
+                return False
 
             live_view_selected = False
 
@@ -1321,9 +1346,24 @@ class HexitecDAQ():
 
         # Allow FP time to process above PUT requests before configuring plugin settings
         IOLoop.instance().call_later(0.04, self.submit_configuration)
+        return True
 
     def submit_configuration(self):
-        """Send each ParameterTree value to the corresponding FP plugin."""
+        """Send each ParameterTree value to the corresponding FP plugin.
+
+        Always clears busy_configuring_fps; sets fp_configuration_failed on error.
+        """
+        try:
+            self._submit_plugin_settings()
+        except Exception as e:
+            logging.exception("Submitting FP configuration failed")
+            self.parent.fem.flag_error("Submitting FP configuration failed", str(e))
+            self.fp_configuration_failed = True
+        finally:
+            self.busy_configuring_fps = False
+
+    def _submit_plugin_settings(self):
+        """Send plugin settings to the FP(s) and live histogram adapters."""
         # Loop overall plugins in ParameterTree, updating fp's settings except reorder
         for plugin in self.param_tree.tree.get("config"):
             # print(f"  [E plugin: {plugin}")
@@ -1374,8 +1414,6 @@ class HexitecDAQ():
         payload = ('{"calibration_enable": %s}' % self.calibration_enable).lower()
         request = ApiAdapterRequest(payload, content_type="application/json")
         self.adapters["live_histogram"].put(command, request)
-
-        self.busy_configuring_fps = False
 
     def transmit_adapter_request(self, adapter, command, request_content, error_message):
         """Transmit request to adapter."""
