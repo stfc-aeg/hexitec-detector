@@ -353,9 +353,13 @@ class HexitecFem():
         Hex2x6CtrlRdma = RdmaUDP(local_ip=self.server_ctrl_ip, local_port=self.server_ctrl_port,
                                  rdma_ip=self.camera_ctrl_ip, rdma_port=self.camera_ctrl_port,
                                  multicast=True, debug=False)
-        ctrl_lane = \
-            UdpCore(Hex2x6CtrlRdma, ctrl_flag=True, iface_name=self.control_interface,
-                    qsfp_idx=self.control_qsfp_idx, lane=self.control_lane)
+        try:
+            ctrl_lane = \
+                UdpCore(Hex2x6CtrlRdma, ctrl_flag=True, iface_name=self.control_interface,
+                        qsfp_idx=self.control_qsfp_idx, lane=self.control_lane)
+        except Exception:
+            Hex2x6CtrlRdma.close()
+            raise
 
         self._set_status_message("Set Control params..")
         IOLoop.instance().call_later(2, self.configure_control_with_multicast,
@@ -373,14 +377,15 @@ class HexitecFem():
             ctrl_lane.set_src_mac(mac=self.camera_ctrl_mac, response_check=False)
             time.sleep(0.001)
             ctrl_lane.set_src_ip(ip=self.camera_ctrl_ip, response_check=False)
-
-            # Close multicast connection
-            Hex2x6CtrlRdma.__del__()
-
-            self._set_status_message("Setting Data Lane 1..")
-            IOLoop.instance().call_later(2, self.setup_data_lane_1)
         except Exception as e:
             self._connect_chain_failed("Setup Control", e)
+            return
+        finally:
+            # Close multicast connection
+            Hex2x6CtrlRdma.close()
+
+        self._set_status_message("Setting Data Lane 1..")
+        IOLoop.instance().call_later(2, self.setup_data_lane_1)
 
     def _connect_chain_failed(self, stage, e):
         """Recover from a failure in a scheduled step of the connect or initialise chain.
@@ -400,8 +405,21 @@ class HexitecFem():
         if self.connect_only_once:
             self.hardware_connected = False
 
+    def _close_setup_rdma(self, rdma):
+        """Close the temporary unicast connection used to configure the data lanes.
+
+        It's opened in setup_data_lane_1 and passed along the chain to setup_farm_mode;
+        data_lane1/2 hold UdpCore objects on it and are used nowhere else. Safe to call
+        more than once.
+        """
+        self.data_lane1 = None
+        self.data_lane2 = None
+        if rdma is not None:
+            rdma.close()
+
     def setup_data_lane_1(self):    # pragma: no cover
         """Setup Data Lane 1's parameters."""
+        Hex2x6CtrlRdma = None
         try:
             # Connect with Control interface
             Hex2x6CtrlRdma = RdmaUDP(local_ip=self.server_ctrl_ip, local_port=self.server_ctrl_port,
@@ -421,6 +439,7 @@ class HexitecFem():
             self._set_status_message("Setting Data Lane 2..")
             IOLoop.instance().call_later(2, self.setup_data_lane_2, Hex2x6CtrlRdma, ctrl_lane)
         except Exception as e:
+            self._close_setup_rdma(Hex2x6CtrlRdma)
             self._connect_chain_failed("Setup Data Lane 1", e)
 
     def setup_data_lane_2(self, Hex2x6CtrlRdma, ctrl_lane):     # pragma: no cover
@@ -432,6 +451,7 @@ class HexitecFem():
             self._set_status_message("Configuring Farm Mode..")
             IOLoop.instance().call_later(2, self.setup_farm_mode, Hex2x6CtrlRdma, ctrl_lane)
         except Exception as e:
+            self._close_setup_rdma(Hex2x6CtrlRdma)
             self._connect_chain_failed("Setup Data Lane 2", e)
 
     def setup_farm_mode(self, Hex2x6CtrlRdma, ctrl_lane):   # pragma: no cover
@@ -505,7 +525,8 @@ class HexitecFem():
             Hex2x6CtrlRdma.udp_rdma_write(address=address, data=lut_entries, burst_len=1)
             self.data_lane1.set_lut_mode()
             self.data_lane2.set_lut_mode()
-            Hex2x6CtrlRdma.__del__()
+            # Close before connect() binds x10g_rdma to the same local port
+            self._close_setup_rdma(Hex2x6CtrlRdma)
 
             if self.connect_only_once:
                 self.connect()
@@ -515,6 +536,7 @@ class HexitecFem():
             else:
                 self.initialise_system()
         except Exception as e:
+            self._close_setup_rdma(Hex2x6CtrlRdma)
             self._connect_chain_failed("Farm Mode Config failed", e)
 
     def nxct_triggering_farm_mode_config(self, ip_addresses, macs, ports, frames_per_trigger):
@@ -669,6 +691,12 @@ class HexitecFem():
 
     def connect(self):
         """Set up hardware connection."""
+        if (self.x10g_rdma is not None) or (self.broadcast_VSRs is not None) or self.vsr_list:
+            # Left over from an earlier attempt that failed without disconnecting: release
+            # them now (powering VSRs off over the old connection, as a disconnect would)
+            # rather than letting them be garbage collected once the new connection is open
+            logging.warning("Releasing connection left over from an earlier attempt")
+            self.disconnect()
         try:
             self.x10g_rdma = RdmaUDP(local_ip=self.server_ctrl_ip, local_port=self.server_ctrl_port,
                                      rdma_ip=self.camera_ctrl_ip, rdma_port=self.camera_ctrl_port,
@@ -770,9 +798,14 @@ class HexitecFem():
                 for vsr in self.vsr_list:
                     vsr.set_leak_detector_fault(True)
         self.connect_only_once = True
-        del self.broadcast_VSRs
+        # Releasing the VsrModule objects runs their __del__, which switches HV, then power,
+        # off over x10g_rdma (skipped if leak fault set above), so release them before
+        # closing it. Assign rather than del, so disconnect() is safe to call again.
+        self.broadcast_VSRs = None
         del self.vsr_list[:]
-        self.x10g_rdma.close()
+        if self.x10g_rdma is not None:
+            self.x10g_rdma.close()
+            self.x10g_rdma = None
 
     def cleanup(self):
         """Cleanup connection."""

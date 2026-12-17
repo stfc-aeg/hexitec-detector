@@ -339,17 +339,92 @@ class TestFem(unittest.TestCase):
         self.test_fem.fem.vsr_list = vsr_list
         self.test_fem.fem.broadcast_VSRs = mocked_vsr_module
         self.test_fem.fem.parent.leak_fault_counter = 1
-        self.test_fem.fem.x10g_rdma = Mock()
+        rdma = Mock()
+        self.test_fem.fem.x10g_rdma = rdma
 
         self.test_fem.fem.disconnect()
-        self.test_fem.fem.x10g_rdma.close.assert_called()
-        # Cannot test whether set_leak_detector () called because vsr(s) objects deleted
-        # self.test_fem.fem.vsr_list[0].set_leak_detector_fault.assert_called()
+        rdma.close.assert_called()
+        mocked_vsr_module.set_leak_detector_fault.assert_called_with(True)
+        assert self.test_fem.fem.x10g_rdma is None
+        assert self.test_fem.fem.broadcast_VSRs is None
+        assert self.test_fem.fem.vsr_list == []
+
+    def test_disconnect_twice(self):
+        """Test a second disconnect (e.g. cam_disconnect's retry, then cleanup) is harmless."""
+        rdma = Mock()
+        self.test_fem.fem.x10g_rdma = rdma
+        self.test_fem.fem.disconnect()
+        self.test_fem.fem.disconnect()
+        rdma.close.assert_called_once_with()
+        assert self.test_fem.fem.x10g_rdma is None
+
+    def test_disconnect_without_connection(self):
+        """Test disconnect (e.g. cleanup at shutdown) works if never connected."""
+        self.test_fem.fem.x10g_rdma = None
+        self.test_fem.fem.broadcast_VSRs = None
+        self.test_fem.fem.vsr_list = []
+        self.test_fem.fem.disconnect()
+        assert self.test_fem.fem.x10g_rdma is None
+
+    def test_disconnect_releases_vsrs_before_closing_rdma(self):
+        """Test VSR objects are released (their __del__ powers off) before socket closes."""
+        order = []
+
+        class FakeVsr:
+            def __init__(self, name):
+                self.name = name
+
+            def set_leak_detector_fault(self, fault):
+                pass
+
+            def __del__(self):
+                order.append(self.name)
+
+        rdma = Mock()
+        rdma.close.side_effect = lambda: order.append("rdma closed")
+        self.test_fem.fem.parent.leak_fault_counter = 0
+        self.test_fem.fem.x10g_rdma = rdma
+        self.test_fem.fem.broadcast_VSRs = FakeVsr("broadcast")
+        self.test_fem.fem.vsr_list = [FakeVsr("vsr1"), FakeVsr("vsr2")]
+
+        self.test_fem.fem.disconnect()
+
+        assert sorted(order[:3]) == ["broadcast", "vsr1", "vsr2"]
+        assert order[3:] == ["rdma closed"]
+
+    @patch("hexitec.HexitecFem.RdmaUDP")
+    def test_connect_releases_leftover_connection(self, mock_RdmaUDP):
+        """Test connect() releases a connection left by a failed attempt before opening."""
+        order = []
+        old_rdma = Mock()
+        old_rdma.close.side_effect = lambda: order.append("old closed")
+        mock_RdmaUDP.side_effect = lambda **kwargs: order.append("new opened") or Mock()
+        self.test_fem.fem.x10g_rdma = old_rdma
+        self.test_fem.fem.broadcast_VSRs = Mock()
+
+        with patch("hexitec.HexitecFem.VsrModule"):
+            self.test_fem.fem.connect()
+
+        assert order == ["old closed", "new opened"]
+        assert self.test_fem.fem.x10g_rdma is not old_rdma
+
+    @patch("hexitec.HexitecFem.RdmaUDP")
+    def test_connect_without_leftover_doesnt_disconnect(self, mock_RdmaUDP):
+        """Test a clean connect() doesn't run the disconnect path."""
+        self.test_fem.fem.x10g_rdma = None
+        self.test_fem.fem.broadcast_VSRs = None
+        self.test_fem.fem.vsr_list = []
+        self.test_fem.fem.disconnect = Mock()
+        with patch("hexitec.HexitecFem.VsrModule"):
+            self.test_fem.fem.connect()
+        self.test_fem.fem.disconnect.assert_not_called()
+        assert len(self.test_fem.fem.vsr_list) == 6
 
     def test_cleanup(self):
         """Test cleanup function works ok."""
+        rdma = self.test_fem.fem.x10g_rdma
         self.test_fem.fem.cleanup()
-        self.test_fem.fem.x10g_rdma.close.assert_called_with()
+        rdma.close.assert_called_with()
 
     def test_set_duration_enable(self):
         """Test set_duration_enable works."""
@@ -522,8 +597,30 @@ class TestFem(unittest.TestCase):
         self._start_connecting()
         ctrl_lane = Mock()
         ctrl_lane.set_dst_mac.side_effect = ValueError("bad mac")
-        self.test_fem.fem.configure_control_with_multicast(Mock(), ctrl_lane)
+        multicast_rdma = Mock()
+        with patch("hexitec.HexitecFem.IOLoop") as mock_loop:
+            self.test_fem.fem.configure_control_with_multicast(multicast_rdma, ctrl_lane)
         self._assert_connect_failed("Setup Control")
+        multicast_rdma.close.assert_called_once_with()
+        mock_loop.instance.return_value.call_later.assert_not_called()
+
+    def test_configure_control_with_multicast_closes_multicast_socket(self):
+        """Test multicast connection closed, and next step scheduled, on success."""
+        multicast_rdma = Mock()
+        with patch("hexitec.HexitecFem.IOLoop") as mock_loop:
+            self.test_fem.fem.configure_control_with_multicast(multicast_rdma, Mock())
+        multicast_rdma.close.assert_called_once_with()
+        mock_loop.instance.return_value.call_later.assert_called_once_with(
+            2, self.test_fem.fem.setup_data_lane_1)
+
+    @patch("hexitec.HexitecFem.UdpCore", side_effect=ValueError("bad iface"))
+    @patch("hexitec.HexitecFem.RdmaUDP")
+    def test_configure_camera_interfaces_closes_socket_on_failure(self, mock_RdmaUDP,
+                                                                  mock_UdpCore):
+        """Test multicast connection closed if setting up the control lane fails."""
+        with pytest.raises(ValueError, match="bad iface"):
+            self.test_fem.fem.configure_camera_interfaces()
+        mock_RdmaUDP.return_value.close.assert_called_once_with()
 
     @patch("hexitec.HexitecFem.UdpCore")
     @patch("hexitec.HexitecFem.RdmaUDP")
@@ -533,13 +630,26 @@ class TestFem(unittest.TestCase):
         mock_UdpCore.return_value.set_filtering.side_effect = struct.error("short response")
         self.test_fem.fem.setup_data_lane_1()
         self._assert_connect_failed("Setup Data Lane 1")
+        mock_RdmaUDP.return_value.close.assert_called_once_with()
+        assert self.test_fem.fem.data_lane1 is None
+
+    @patch("hexitec.HexitecFem.RdmaUDP", side_effect=socket.error("bind failed"))
+    def test_setup_data_lane_1_handles_connection_failure(self, mock_RdmaUDP):
+        """Test failing to open the setup connection is handled (nothing to close)."""
+        self._start_connecting()
+        self.test_fem.fem.setup_data_lane_1()
+        self._assert_connect_failed("Setup Data Lane 1")
 
     @patch("hexitec.HexitecFem.UdpCore", side_effect=KeyError("lane"))
     def test_setup_data_lane_2_handles_any_exception(self, mock_UdpCore):
         """Test an unexpected exception in this callback doesn't leave the system stuck."""
         self._start_connecting()
-        self.test_fem.fem.setup_data_lane_2(Mock(), Mock())
+        setup_rdma = Mock()
+        self.test_fem.fem.data_lane1 = Mock()
+        self.test_fem.fem.setup_data_lane_2(setup_rdma, Mock())
         self._assert_connect_failed("Setup Data Lane 2")
+        setup_rdma.close.assert_called_once_with()
+        assert self.test_fem.fem.data_lane1 is None
 
     def test_setup_farm_mode_handles_any_exception(self):
         """Test an unexpected exception in this callback doesn't leave the system stuck."""
@@ -547,8 +657,33 @@ class TestFem(unittest.TestCase):
         self.test_fem.fem.data_lane1 = Mock()
         self.test_fem.fem.data_lane1.set_dst_ip.side_effect = TypeError("bad ip")
         self.test_fem.fem.data_lane2 = Mock()
-        self.test_fem.fem.setup_farm_mode(Mock(), Mock())
+        setup_rdma = Mock()
+        self.test_fem.fem.setup_farm_mode(setup_rdma, Mock())
         self._assert_connect_failed("Farm Mode Config failed")
+        setup_rdma.close.assert_called_once_with()
+        assert self.test_fem.fem.data_lane1 is None
+        assert self.test_fem.fem.data_lane2 is None
+
+    def test_setup_farm_mode_closes_setup_socket_before_initialise(self):
+        """Test setup connection closed before the next step uses the main connection."""
+        order = []
+        setup_rdma = Mock()
+        setup_rdma.close.side_effect = lambda: order.append("setup closed")
+        self.test_fem.fem.connect_only_once = False      # Initialise path
+        self.test_fem.fem.initialise_system = Mock(side_effect=lambda: order.append("init"))
+        self.test_fem.fem.data_lane1 = Mock()
+        self.test_fem.fem.data_lane2 = Mock()
+        self.test_fem.fem.parent.daq.get_adapter_config = Mock(return_value={})
+        self.test_fem.fem.extract_frame_receiver_interfaces = Mock(return_value=([], []))
+        self.test_fem.fem.triggering_mode = "none"
+        self.test_fem.fem.parent.operating_mode = "NXCT"
+
+        with patch("hexitec.HexitecFem.time"):
+            self.test_fem.fem.setup_farm_mode(setup_rdma, Mock())
+
+        assert order == ["setup closed", "init"]
+        assert self.test_fem.fem.data_lane1 is None
+        assert self.test_fem.fem.data_lane2 is None
 
     def test_cam_connect_completed_handles_fp_configuration_exception(self):
         """Test FP configuration failure after connecting flags error, stays connected."""
