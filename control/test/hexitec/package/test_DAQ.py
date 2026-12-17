@@ -1533,3 +1533,17 @@ class TestDAQ(unittest.TestCase):
                 # TODO: REPLACE ANY WITH ApiAdapterRequest
                 call("config/discrimination/pixel_grid_size", ANY)
             ])
+
+
+@pytest.mark.parametrize("operating_mode, stacked, dataset", [
+    ("EPAC", True, "stacked_frames"),
+    ("NXCT", False, "processed_frames"),
+])
+def test_stacked_plugin_selected_defined_per_operating_mode(operating_mode, stacked, dataset):
+    """Test stacked_plugin_selected and selected_dataset are set for each operating mode."""
+    fixture = DAQTestFixture()
+    fixture.detector.operating_mode = operating_mode
+    with patch("hexitec.HexitecDAQ.ParameterTree"):
+        daq = HexitecDAQ(fixture.detector, fixture.file_dir, fixture.file_name)
+    assert daq.stacked_plugin_selected is stacked
+    assert daq.selected_dataset == dataset

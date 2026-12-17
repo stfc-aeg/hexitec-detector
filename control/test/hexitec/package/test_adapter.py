@@ -1300,3 +1300,30 @@ class TestDetector(unittest.TestCase):
         assert self.test_adapter.detector.status_message == ""
         assert self.test_adapter.detector.software_state == "Error"
         assert self.test_adapter.detector.system_health is False
+
+
+def _make_detector(options):
+    """Build a Hexitec object from options, with FEM, DAQ and polling patched out."""
+    with patch("hexitec.adapter.HexitecFem"), patch("hexitec.adapter.HexitecDAQ"):
+        with patch("hexitec.adapter.Hexitec.start_polling"):
+            return Hexitec(options)
+
+
+@pytest.mark.parametrize("configured, expected", [
+    (None, "NXCT"),         # Default
+    ("NXCT", "NXCT"),
+    ("EPAC", "EPAC"),
+    ("epac", "EPAC"),       # Case and whitespace tolerated
+    (" Nxct ", "NXCT"),
+])
+def test_operating_mode_normalised(configured, expected):
+    """Test operating_mode from config is normalised to EPAC or NXCT."""
+    options = {} if configured is None else {"operating_mode": configured}
+    assert _make_detector(options).operating_mode == expected
+
+
+def test_operating_mode_invalid_rejected():
+    """Test an unknown operating_mode stops the adapter loading, with a clear error."""
+    from hexitec.adapter import HexitecError
+    with pytest.raises(HexitecError, match="Invalid operating_mode 'EPCA'"):
+        _make_detector({"operating_mode": "EPCA"})

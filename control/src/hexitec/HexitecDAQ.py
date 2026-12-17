@@ -100,13 +100,9 @@ class HexitecDAQ():
         self.bin_start = 0
         self.bin_width = 10.0
         self.number_histograms = int((self.bin_end - self.bin_start) / self.bin_width)
-        self.selected_dataset = "processed_frames"
-        if self.parent.operating_mode == "EPAC":
-            self.selected_dataset = "stacked_frames"
-            self.stacked_plugin_selected = True
-        elif self.parent.operating_mode == "NXCT":
-            self.selected_dataset = "processed_frames"
-            self.stacked_plugin_selected = False
+        # Stacked plugin (and its dataset) only used in EPAC mode; defined for every mode
+        self.stacked_plugin_selected = (self.parent.operating_mode == "EPAC")
+        self.selected_dataset = "stacked_frames" if self.stacked_plugin_selected else "processed_frames"
 
         self.max_frames_received = 0
         self.pass_pixel_spectra = True

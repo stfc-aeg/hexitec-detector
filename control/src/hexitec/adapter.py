@@ -182,6 +182,7 @@ class Hexitec():
     PROCESSING_NODES = 'processing_nodes'
     ODIN_CONTROL_NODE = 'odin_control_node'
     OPERATING_MODE = 'operating_mode'
+    OPERATING_MODES = ("EPAC", "NXCT")
 
     def __init__(self, options):
         """Initialise the Hexitec object.
@@ -195,7 +196,12 @@ class Hexitec():
         processing_nodes = options.get(self.PROCESSING_NODES, "")
         self.processing_nodes = processing_nodes.replace(" ", "").split(",")
         self.odin_control_node = options.get(self.ODIN_CONTROL_NODE, "")
-        self.operating_mode = options.get(self.OPERATING_MODE, "NXCT")
+        operating_mode = str(options.get(self.OPERATING_MODE, "NXCT")).strip().upper()
+        if operating_mode not in self.OPERATING_MODES:
+            raise HexitecError(
+                f"Invalid {self.OPERATING_MODE} '{options.get(self.OPERATING_MODE)}' in config; "
+                f"must be one of: {', '.join(self.OPERATING_MODES)}")
+        self.operating_mode = operating_mode
 
         self.number_frames = options.get("acquisition_num_frames", defaults.number_frames)
         self.number_frames_to_request = self.number_frames
