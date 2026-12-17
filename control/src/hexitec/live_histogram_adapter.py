@@ -468,7 +468,7 @@ class LiveViewer(object):
         This method is used to reset the channel frame counts to known values.
         :param data: channel frame count data to set
         """
-        data = self.convert_to_string(data)
+        data = convert_unicode_to_string(data)
         logging.debug("Data Type: %s", type(data).__name__)
         for channel in self.ipc_channels:
             if channel.endpoint in data:
