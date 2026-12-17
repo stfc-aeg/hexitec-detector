@@ -486,18 +486,7 @@ class HexitecFem():
             fr = self.parent.daq.get_adapter_config("fr")
             addresses, ports = self.extract_frame_receiver_interfaces(fr)
 
-            # Generate MAC addresses
-            macs = []
-            for i in range(len(addresses)):
-                for target_ip in self.farm_target_ip:
-                    if target_ip == addresses[i]:
-                        mac = self.farm_target_mac[i]
-                        macs.append(mac)
-                        break
-            if len(macs) != len(addresses):
-                e = f"Farm Mode: IP/MAC mismatch: {len(addresses)} IPs but {len(macs)} MACs"
-                self.flag_error(e)
-                raise HexitecFemError(e)
+            macs = self.lookup_farm_target_macs(addresses)
 
             if self.triggering_mode == "none":
                 if self.parent.operating_mode == "NXCT":
@@ -542,10 +531,33 @@ class HexitecFem():
             self._close_setup_rdma(Hex2x6CtrlRdma)
             self._connect_chain_failed("Farm Mode Config failed", e)
 
-    def nxct_triggering_farm_mode_config(self, ip_addresses, macs, ports, frames_per_trigger):
-        """Determine Farm Mode configuration, based on NXCT instances and frames per trigger.
+    def lookup_farm_target_macs(self, addresses):
+        """Return the MAC for each frame receiver address, from the farm mode targets.
 
-        Round-robin, N frames (per trigger) to each NXCT instance."""
+        Each address is matched against farm_target_ip and given the MAC at the same
+        position in farm_target_mac (the first match, if an IP is listed more than once).
+        Raises HexitecFemError naming any address that isn't a farm mode target.
+        """
+        macs = []
+        missing = []
+        for address in addresses:
+            for index, target_ip in enumerate(self.farm_target_ip):
+                if target_ip == address:
+                    macs.append(self.farm_target_mac[index])
+                    break
+            else:
+                missing.append(address)
+        if missing:
+            raise HexitecFemError(f"Farm Mode: frame receiver address(es) {', '.join(missing)} "
+                                  f"not in farm_target_ip")
+        return macs
+
+    def nxct_triggering_farm_mode_config(self, ip_addresses, macs, ports, frames_per_trigger):
+        """Determine NXCT's Farm Mode configuration, triggered mode.
+
+        NXCT is round-robin, one frame to each Odin instance, whatever the triggering mode, so
+        this is the untriggered configuration. frames_per_trigger is unused: it still reaches
+        the VSRs and frameProcessor plugins, but doesn't shape NXCT's LUTs."""
         return self.nxct_untriggering_farm_mode_config(ip_addresses, macs, ports)
 
     def epac_triggering_farm_mode_config(self, ip_addresses, macs, ports, frames_per_trigger):

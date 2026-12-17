@@ -157,6 +157,58 @@ class TestFem(unittest.TestCase):
         assert addresses == ['192.168.0.27', '130.246.17.170']
         assert ports == [61649, 61651]
 
+    def test_lookup_farm_target_macs_uses_matching_target(self):
+        """Test each address gets the MAC paired with its IP, not the MAC at its own index."""
+        fem = self.test_fem.fem
+        fem.farm_target_ip = ['10.0.1.1', '10.0.2.1', '10.0.1.2']
+        fem.farm_target_mac = ['aa:00:00:00:00:01', 'aa:00:00:00:00:02', 'aa:00:00:00:00:03']
+        # FR order differs from farm_target_ip order (e.g. a FR down, or files reordered)
+        macs = fem.lookup_farm_target_macs(['10.0.1.2', '10.0.1.1'])
+        assert macs == ['aa:00:00:00:00:03', 'aa:00:00:00:00:01']
+
+    def test_lookup_farm_target_macs_handles_more_addresses_than_targets(self):
+        """Test EPAC's per-FR address lists (more addresses than targets) map correctly."""
+        fem = self.test_fem.fem
+        fem.farm_target_ip = ['10.0.2.1', '10.0.1.1']
+        fem.farm_target_mac = ['64:9d:99:b2:79:b8', '64:9d:99:b2:79:b7']
+        addresses = ['10.0.2.1', '10.0.1.1', '10.0.1.1', '10.0.2.1']
+        macs = fem.lookup_farm_target_macs(addresses)
+        assert macs == ['64:9d:99:b2:79:b8', '64:9d:99:b2:79:b7',
+                        '64:9d:99:b2:79:b7', '64:9d:99:b2:79:b8']
+
+    def test_lookup_farm_target_macs_duplicate_target_ip(self):
+        """Test an IP listed twice (NXCT node 4 and 8 share 10.0.2.4) maps to a MAC."""
+        fem = self.test_fem.fem
+        fem.farm_target_ip = ['10.0.1.1', '10.0.2.4', '10.0.2.1', '10.0.2.4']
+        fem.farm_target_mac = ['aa:00:00:00:00:01', 'aa:00:00:00:00:04',
+                               'aa:00:00:00:00:05', 'aa:00:00:00:00:04']
+        macs = fem.lookup_farm_target_macs(['10.0.1.1', '10.0.2.4', '10.0.2.1', '10.0.2.4'])
+        assert macs == ['aa:00:00:00:00:01', 'aa:00:00:00:00:04',
+                        'aa:00:00:00:00:05', 'aa:00:00:00:00:04']
+
+    def test_lookup_farm_target_macs_reports_unknown_address(self):
+        """Test an FR address missing from farm_target_ip raises, naming the address."""
+        fem = self.test_fem.fem
+        fem.farm_target_ip = ['10.0.1.1']
+        fem.farm_target_mac = ['aa:00:00:00:00:01']
+        with pytest.raises(HexitecFemError) as exc_info:
+            fem.lookup_farm_target_macs(['10.0.1.1', '10.0.9.9'])
+        assert "10.0.9.9" in str(exc_info.value)
+
+    def test_lookup_farm_target_macs_nxct_deploy(self):
+        """Test the NXCT deploy's farm mode targets against its eight FR rx_addresses."""
+        fem = self.test_fem.fem
+        fem.farm_target_ip = ("10.0.1.1 10.0.1.2 10.0.1.3 10.0.2.4 "
+                              "10.0.2.1 10.0.2.2 10.0.2.3 10.0.2.4").split()
+        fem.farm_target_mac = ("5c:6f:69:f8:6b:a0 5c:6f:69:f8:57:d0 5c:6f:69:f8:a3:e0 "
+                               "5c:6f:69:f8:7a:11 5c:6f:69:f8:6b:a1 5c:6f:69:f8:57:d1 "
+                               "5c:6f:69:f8:a3:e1 5c:6f:69:f8:7a:11").split()
+        # All FRs up: same order as the targets, so old and new lookups agree
+        assert fem.lookup_farm_target_macs(list(fem.farm_target_ip)) == fem.farm_target_mac
+        # Node 1 (10.0.1.1) down: the old index lookup shifted every MAC by one
+        macs = fem.lookup_farm_target_macs(fem.farm_target_ip[1:])
+        assert macs == fem.farm_target_mac[1:]
+
     def test_extract_entries_from_string(self):
         """Test extracting entries from space separated string."""
         test_string = "10.0.2.1,10.0.2.2,10.0.2.3"
