@@ -521,6 +521,35 @@ class HexitecDAQ():
             self.parent.software_state = "Error"
             return
 
+        try:
+            # Closes the file however writing ends
+            with hdf_file:
+                error_code = self._write_meta_data(hdf_file)
+        except Exception as e:
+            logging.exception("Writing meta data to '%s' failed", self.hdf_file_location)
+            self.parent.fem.flag_error("Writing meta data to %s" % self.hdf_file_location, str(e))
+            # Acquisition is over either way: don't leave the DAQ waiting
+            self.processing_interruptable = False
+            self.in_progress = False
+            self.daq_ready = True
+            return
+
+        if (error_code == 0):
+            self.parent.fem._set_status_message("Meta data added to {}".format(
+                self.hdf_file_location))
+        else:
+            self.parent.fem.flag_error("Meta data writer unable to access file(s)!")
+
+        self.parent.software_state = "Ready"
+        self.processing_interruptable = False
+        self.in_progress = False
+        self.daq_ready = True
+        if self.parent.archiver_configured:
+            # Signal archiver to archive data files
+            self.signal_archiver()
+
+    def _write_meta_data(self, hdf_file):
+        """Write the hexitec, hdf and fp meta data groups; return write_metadata's error code."""
         error_code = 0
         # Create metadata group, add dataset to it and pass to write function
         parent_metadata_group = hdf_file.create_group("hexitec")
@@ -542,21 +571,7 @@ class HexitecDAQ():
         fp_metadata_group = hdf_file.create_group("fp")
         fp_tree_dict = fp_instances
         self.write_metadata(fp_metadata_group, fp_tree_dict, hdf_file)
-
-        if (error_code == 0):
-            self.parent.fem._set_status_message("Meta data added to {}".format(
-                self.hdf_file_location))
-        else:
-            self.parent.fem.flag_error("Meta data writer unable to access file(s)!")
-
-        hdf_file.close()
-        self.parent.software_state = "Ready"
-        self.processing_interruptable = False
-        self.in_progress = False
-        self.daq_ready = True
-        if self.parent.archiver_configured:
-            # Signal archiver to archive data files
-            self.signal_archiver()
+        return error_code
 
     def signal_archiver(self):  # pragma: no cover
         """Signal data files to archive."""

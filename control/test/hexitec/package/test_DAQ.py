@@ -9,6 +9,8 @@ from datetime import timezone
 import statistics
 import unittest
 import os.path
+import tempfile
+import h5py
 import pytest
 import time
 
@@ -900,6 +902,44 @@ class TestDAQ(unittest.TestCase):
             assert self.test_daq.daq.parent.fem.status_message == "Meta data added to "
             assert self.test_daq.daq.parent.software_state == "Ready"
             self.test_daq.daq.signal_archiver.assert_called()
+
+    def test_prepare_hdf_file_closes_file(self):
+        """Test the meta data file is closed after writing."""
+        with patch("hexitec.HexitecDAQ.IOLoop"), patch("h5py.File") as mock_file:
+            self.test_daq.daq.write_metadata = Mock(return_value=0)
+            self.test_daq.daq.signal_archiver = Mock()
+            self.test_daq.daq.prepare_hdf_file()
+            mock_file.return_value.__exit__.assert_called_once()
+
+    def test_prepare_hdf_file_handles_exception_while_writing(self):
+        """Test a failure mid-write closes the file, flags error and finishes the DAQ."""
+        with patch("hexitec.HexitecDAQ.IOLoop"), patch("h5py.File") as mock_file:
+            self.test_daq.daq.in_progress = True
+            self.test_daq.daq.daq_ready = False
+            self.test_daq.daq.parent.archiver_configured = True
+            self.test_daq.daq.write_metadata = Mock(side_effect=RuntimeError("fp gone"))
+            self.test_daq.daq.signal_archiver = Mock()
+
+            self.test_daq.daq.prepare_hdf_file()
+
+            mock_file.return_value.__exit__.assert_called_once()
+            assert self.test_daq.daq.in_progress is False
+            assert self.test_daq.daq.daq_ready is True
+            assert "fp gone" in self.test_daq.daq.parent.fem.status_error
+            assert self.test_daq.daq.parent.software_state == "Error"
+            self.test_daq.daq.signal_archiver.assert_not_called()
+
+    def test_prepare_hdf_file_releases_real_file_after_exception(self):
+        """Test (with a real HDF5 file) that a failed write doesn't leave the file open."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            location = os.path.join(tmp_dir, "meta.h5")
+            self.test_daq.daq.hdf_file_location = location
+            self.test_daq.daq.write_metadata = Mock(side_effect=RuntimeError("boom"))
+            with patch("hexitec.HexitecDAQ.IOLoop"):
+                self.test_daq.daq.prepare_hdf_file()
+            # A leaked handle would make re-opening for writing fail
+            with h5py.File(location, "w") as f:
+                f.create_group("ok")
 
     def test_prepare_hdf_file_fails_inaccessible_config_files(self):
         """Test that function flags if a config file is inaccessible to write_metadata."""
