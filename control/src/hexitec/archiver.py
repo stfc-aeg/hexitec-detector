@@ -15,6 +15,8 @@ import subprocess
 import h5py
 import glob
 import os
+import re
+import selectors
 
 from threading import Thread
 from tornado.escape import json_decode
@@ -342,30 +344,65 @@ class Archiver():
         except ValueError as e:
             self.flag_error(f"Error parsing {string_object}: {e}")
 
+    # Longest wait for rsync output before re-checking whether it has exited
+    RSYNC_POLL_TIMEOUT = 0.5
+
     def execute_rsync_command(self, cmd):
-        """Execute rsync command through subprocess."""
+        """Execute rsync command through subprocess.
+
+        Returns (bOK, errors, rc): bOK is False if rsync wrote to stderr, exited non-zero, or
+        couldn't be run (rc is then None).
+        """
         errors = []
         bOK = True
-        rc = 0
+        rc = None
+        proc = None
         try:
-            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            os.set_blocking(self.proc.stdout.fileno(), False)
-            os.set_blocking(self.proc.stderr.fileno(), False)
-            while self.proc.poll() is None:
-                error_line = self.proc.stderr.readline()
-                if len(error_line) > 0:
-                    bOK = False
-                    errors.append(self.parse_error_bytes(error_line))
-                output_line = self.proc.stdout.readline()
-                if len(output_line) > 0:
-                    self.parse_rsync_output(output_line)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # Published for stop_background_tasks() to kill
+            self.proc = proc
+            os.set_blocking(proc.stdout.fileno(), False)
+            os.set_blocking(proc.stderr.fileno(), False)
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                selector.register(proc.stderr, selectors.EVENT_READ)
+                while proc.poll() is None:
+                    # Sleep until there is output (or timeout), instead of spinning
+                    selector.select(timeout=self.RSYNC_POLL_TIMEOUT)
+                    if self._read_rsync_lines(proc, errors):
+                        bOK = False
+            # Drain whatever was written between the last read and rsync exiting
+            if self._read_rsync_lines(proc, errors):
+                bOK = False
+            rc = proc.returncode
+            if rc != 0:
+                bOK = False
         except Exception as e:
+            bOK = False
             self.flag_error(f"rsync error, subprocess returned: {e}")
-        rc = self.proc.returncode
-        # Delete subprocess handle after file(s) transfered
-        del self.proc
-        self.proc = None
+            if (proc is not None) and (proc.poll() is None):
+                proc.kill()
+                proc.wait()
+            if proc is not None:
+                rc = proc.returncode
+        finally:
+            # Delete subprocess handle after file(s) transfered
+            self.proc = None
         return bOK, errors, rc
+
+    def _read_rsync_lines(self, proc, errors):
+        """Read all available rsync output; return True if any error lines were read."""
+        error_read = False
+        for error_line in iter(proc.stderr.readline, b''):
+            if error_line is None:  # Non-blocking pipe, nothing (more) to read
+                break
+            error_read = True
+            errors.append(self.parse_error_bytes(error_line))
+        for output_line in iter(proc.stdout.readline, b''):
+            if output_line is None:
+                break
+            self.parse_rsync_output(output_line)
+        return error_read
 
     def parse_error_bytes(self, bytes_object):
         """Parse bytes object into string."""
@@ -408,7 +445,11 @@ class Archiver():
         dest_file = f'{filename}'
         # Extract metadata from first source file
         source_file = source_files[0]
-        dataset_names, ps_dset, si_dset, ss_dset, num_datasets = self.extract_meta_data(source_file)
+        meta_data = self.extract_meta_data(source_file)
+        if not isinstance(meta_data, tuple):
+            # Error code (already flagged)
+            return meta_data
+        dataset_names, ps_dset, si_dset, ss_dset, num_datasets = meta_data
 
         logging.debug(f"first file contains: {dataset_names} dataset_names")
 
@@ -430,9 +471,13 @@ class Archiver():
             return -1
         summed_spectra_summed = np.zeros((ss_dset.shape[1]), dtype=ss_dset.dtype)
 
+        aggregated = self.aggregate_data_across_files(source_files, num_datasets, pixel_spectra_summed,
+                                                      summed_images_summed, summed_spectra_summed)
+        if not isinstance(aggregated, tuple):
+            # Error code (already flagged)
+            return aggregated
         vsources, pixel_spectra_summed, summed_images_summed, summed_spectra_summed, num_frames, dtype, inshape = \
-            self.aggregate_data_across_files(source_files, num_datasets, pixel_spectra_summed,
-                                             summed_images_summed, summed_spectra_summed)
+            aggregated
 
         layout = []
         dataset_index = [0 for idx in range(num_datasets)]
@@ -701,15 +746,16 @@ class Archiver():
                     index += 1
         return vsources, pixel_spectra_summed, summed_images_summed, summed_spectra_summed, num_frames, dtype, inshape
 
+    # Data files are <prefix>_NNNNNN.h5 (odin-data FileWriter numbers them "%06zu")
+    DATA_FILE_PATTERN = re.compile(r"_\d{6}\.h5$")
+
     def check_run_data_completed(self, file):
-        """Checks whether all data files of current run archived."""
-        # All data files are of the format <prefix>_00000N.h5
-        # The user can only change <prefix>
-        # The Meta data is of the format <prefix>.h5
-        bRunCompleted = False
-        if "_00000" not in file:
-            bRunCompleted = True
-        return bRunCompleted
+        """Checks whether all data files of current run archived.
+
+        The meta data file, <prefix>.h5, is written (and queued) after the run's data files,
+        <prefix>_NNNNNN.h5, so receiving it means the run is complete.
+        """
+        return self.DATA_FILE_PATTERN.search(os.path.basename(file)) is None
 
     def flag_error(self, message, e=None):
         """Log error message to parameter tree."""

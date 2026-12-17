@@ -4,6 +4,8 @@ Test Cases for the archiver in hexitec.archiver.
 Christian Angelsen, STFC Detector Systems Software Group
 """
 
+import sys
+import time
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
@@ -110,46 +112,79 @@ class TestArchiver(unittest.TestCase):
             mock_popen.return_value.poll.return_value = 0
             self.assertEqual(self.archiver.is_server_accessible('server'), 0)
 
-    def test_execute_rsync_command(self):
-        with patch('subprocess.Popen') as mock_popen:
-            mock_proc = MagicMock()
-            mock_proc.poll.side_effect = [None, None, 0]
-            mock_proc.stdout.readline.side_effect = [b'output_line', b'']
-            mock_proc.stderr.readline.side_effect = [b'error_line', b'']
-            mock_proc.returncode = 0
-            mock_popen.return_value = mock_proc
+    # execute_rsync_command is exercised with real, short-lived subprocesses (the Python
+    # interpreter standing in for rsync), so the pipe handling is tested for real
 
-            bOK, errors, rc = self.archiver.execute_rsync_command(['rsync', 'cmd'])
-            self.assertFalse(bOK)
-            self.assertEqual(errors, ['error_line'])
-            self.assertEqual(rc, 0)
+    def _run(self, script):
+        return self.archiver.execute_rsync_command([sys.executable, "-c", script])
+
+    def test_execute_rsync_command(self):
+        """Test a clean transfer: output parsed, no errors, rc 0."""
+        bOK, errors, rc = self._run("print('08-11-002_000000.h5')")
+        self.assertTrue(bOK)
+        self.assertEqual(errors, [])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.archiver.filename_transferring, "08-11-002_000000.h5")
+        self.assertIsNone(self.archiver.proc)
 
     def test_execute_rsync_command_with_errors(self):
         """Test execute_rsync_command captures stderr errors."""
-        with patch('subprocess.Popen') as mock_popen:
-            mock_proc = MagicMock()
-            mock_proc.poll.side_effect = [None, 0]
-            mock_proc.stdout.readline.return_value = b''
-            mock_proc.stderr.readline.side_effect = [b'error message', b'']
-            mock_proc.returncode = 1
-            mock_popen.return_value = mock_proc
+        bOK, errors, rc = self._run(
+            "import sys; sys.stderr.write('rsync: link_stat failed\\n'); sys.exit(23)")
+        self.assertFalse(bOK)
+        self.assertEqual(errors, ["rsync: link_stat failed"])
+        self.assertEqual(rc, 23)
 
-            bOK, errors, rc = self.archiver.execute_rsync_command(['rsync', 'cmd'])
+    def test_execute_rsync_command_reads_output_written_just_before_exit(self):
+        """Test stderr written immediately before exiting is still captured (drained)."""
+        script = "import sys; sys.stderr.write('late error\\n'); sys.stderr.flush()"
+        for _ in range(5):  # Timing dependent before the fix; repeat to be sure
+            bOK, errors, rc = self._run(script)
             self.assertFalse(bOK)
-            self.assertEqual(errors, ['error message'])
-            self.assertEqual(rc, 1)
+            self.assertEqual(errors, ["late error"])
+
+    def test_execute_rsync_command_nonzero_exit_without_stderr_fails(self):
+        """Test a non-zero exit status counts as failure even with nothing on stderr."""
+        bOK, errors, rc = self._run("import sys; sys.exit(12)")
+        self.assertFalse(bOK)
+        self.assertEqual(errors, [])
+        self.assertEqual(rc, 12)
+
+    def test_execute_rsync_command_handles_popen_failure(self):
+        """Test a command that can't be started is reported, rather than crashing."""
+        with patch('hexitec.archiver.logging.error') as mock_logging:
+            bOK, errors, rc = self.archiver.execute_rsync_command(["/nonexistent/rsync"])
+        self.assertFalse(bOK)
+        self.assertIsNone(rc)
+        mock_logging.assert_called_once()
+        self.assertIsNone(self.archiver.proc)
 
     def test_execute_rsync_command_exception_handling(self):
-        """Test execute_rsync_command handles exceptions gracefully."""
-        with patch('subprocess.Popen') as mock_popen:
-            mock_proc = MagicMock()
-            mock_proc.poll.side_effect = Exception("Process error")
-            mock_proc.returncode = None
-            mock_popen.return_value = mock_proc
+        """Test an exception mid-transfer is reported and the subprocess killed."""
+        script = "import time; print('a.h5', flush=True); time.sleep(30)"
+        with patch.object(self.archiver, "parse_rsync_output", side_effect=Exception("parse")), \
+                patch('hexitec.archiver.logging.error') as mock_logging:
+            start = time.monotonic()
+            bOK, errors, rc = self._run(script)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertFalse(bOK)
+        self.assertLess(rc, 0)      # Killed by signal
+        mock_logging.assert_called_once()
 
-            with patch('hexitec.archiver.logging.error') as mock_logging:
-                bOK, errors, rc = self.archiver.execute_rsync_command(['rsync', 'cmd'])
-                mock_logging.assert_called_once()
+    def test_execute_rsync_command_does_not_busy_wait(self):
+        """Test output is waited for, rather than polled in a tight loop."""
+        reads = []
+        original = self.archiver._read_rsync_lines
+
+        def counting_read(proc, errors):
+            reads.append(1)
+            return original(proc, errors)
+
+        with patch.object(self.archiver, "_read_rsync_lines", side_effect=counting_read):
+            bOK, errors, rc = self._run("import time; time.sleep(1)")
+        self.assertTrue(bOK)
+        # ~1 s at a 0.5 s timeout: a handful of reads (a spinning loop makes many thousands)
+        self.assertLess(len(reads), 10)
 
     def test_parse_rsync_output_sets_filename_transferring(self):
         self.archiver.parse_rsync_output(b'08-11-002_000000.h5')
@@ -443,6 +478,42 @@ class TestArchiver(unittest.TestCase):
 
         result = self.archiver.map_virtual_datasets('test.h5')
         self.assertEqual(result, -1)
+
+    @patch('hexitec.archiver.glob.glob')
+    @patch('hexitec.archiver.Archiver.extract_meta_data')
+    def test_map_virtual_datasets_handles_unreadable_first_file(self, mock_extract_meta, mock_glob):
+        """Test an error code from extract_meta_data is returned, not unpacked (TypeError)."""
+        mock_glob.return_value = ['/tmp/test_000000.h5']
+        mock_extract_meta.return_value = -1
+
+        result = self.archiver.map_virtual_datasets('test.h5')
+        self.assertEqual(result, -1)
+
+    @patch('hexitec.archiver.glob.glob')
+    @patch('hexitec.archiver.Archiver.extract_meta_data')
+    @patch('hexitec.archiver.Archiver.aggregate_data_across_files')
+    @patch('hexitec.archiver.Archiver.build_virtual_layout')
+    def test_map_virtual_datasets_handles_aggregate_error(self, mock_build_layout, mock_aggregate,
+                                                          mock_extract_meta, mock_glob):
+        """Test an error code from aggregate_data_across_files is returned, not unpacked."""
+        mock_glob.return_value = ['/tmp/test_000000.h5']
+        ps_dset = MagicMock(shape=(10, 8, 8, 2), dtype=np.uint32)
+        si_dset = MagicMock(shape=(10, 8, 80), dtype=np.uint32)
+        ss_dset = MagicMock(shape=(10, 2048), dtype=np.uint32)
+        mock_extract_meta.return_value = (['pixel_spectra'], ps_dset, si_dset, ss_dset, 1)
+        mock_aggregate.return_value = -2
+
+        result = self.archiver.map_virtual_datasets('test.h5')
+        self.assertEqual(result, -2)
+        mock_build_layout.assert_not_called()
+
+    def test_check_run_data_completed(self):
+        """Test only the meta data file (no _NNNNNN suffix) marks the run complete."""
+        for data_file in ["/data/run_000000.h5", "/data/run_000009.h5", "/data/run_000010.h5",
+                          "/data/run_000123.h5", "/data/08-11-002_001000.h5"]:
+            self.assertFalse(self.archiver.check_run_data_completed(data_file), data_file)
+        for meta_file in ["/data/run.h5", "/data/08-11-002.h5"]:
+            self.assertTrue(self.archiver.check_run_data_completed(meta_file), meta_file)
 
     @patch('hexitec.archiver.glob.glob')
     @patch('hexitec.archiver.Archiver.extract_meta_data')
