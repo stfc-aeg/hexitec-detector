@@ -526,6 +526,20 @@ class TestDetector(unittest.TestCase):
         self.test_adapter.detector.fem.connect_hardware.assert_called()
         assert self.test_adapter.detector.software_state == "Connecting"
 
+    def test_connect_hardware_prepares_farm_mode_every_time(self):
+        """Test farm mode and hexitec config are (re)loaded on every connect."""
+        detector = self.test_adapter.detector
+        detector.software_state = "Cold"
+        detector.prepare_fem_farm_mode = Mock()
+        detector.fem.set_hexitec_config = Mock()
+        detector.fem.connect_hardware = Mock()
+        detector.connect_hardware("")
+        detector.software_state = "Disconnected"
+        detector.connect_hardware("")
+        assert detector.prepare_fem_farm_mode.call_count == 2
+        assert detector.fem.set_hexitec_config.call_count == 2
+        assert detector.fem.connect_hardware.call_count == 2
+
     def test_connect_hardware_handles_interlocked(self):
         """Test function prevents connecting when interlocked."""
         self.test_adapter.detector.adapters = self.test_adapter.adapters

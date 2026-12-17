@@ -268,7 +268,6 @@ class Hexitec():
         #  Acquiring, Cleared, Cold, Connecting, Disconnected, Environs,
         #  Error, Idle, Initialising, Interlocked, Offsets, Ready
         self.software_state = "Cold"
-        self.cold_start = True
 
         detector = ParameterTree({
             "fem": self.fem.param_tree,
@@ -500,9 +499,8 @@ class Hexitec():
             # Reset leak fault counter
             self.leak_fault_counter = 0
             # Must ensure Odin data configured before connecting
-            if self.cold_start:
-                self.prepare_fem_farm_mode()
-                self.fem.set_hexitec_config("")
+            self.prepare_fem_farm_mode()
+            self.fem.set_hexitec_config("")
             self.software_state = "Connecting"
             self.fem.connect_hardware(msg)
 

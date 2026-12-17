@@ -453,20 +453,17 @@ class TestFem(unittest.TestCase):
         self.test_fem.fem.health = health
         assert self.test_fem.fem.get_health() is health
 
-    def test_connect_hardware_handles_cold_start(self):
-        """Test that connecting from 'cold' works OK."""
-        self.test_fem.fem.parent.cold_start = True
-        self.test_fem.fem.parent.daq.commit_configuration = Mock()
-        self.test_fem.fem.connect_hardware()
-        # TODO: Should be False, once S/W can read F/W to determine whether Control intf setup
-        assert self.test_fem.fem.parent.cold_start is True
-
-    def test_connect_hardware_handles_non_cold_start(self):
-        """Test that connecting works OK."""
-        self.test_fem.fem.parent.cold_start = False
+    def test_connect_hardware_configures_camera_interfaces(self):
+        """Test that every connect starts by configuring the camera interfaces."""
+        self.test_fem.fem.hardware_connected = False
+        self.test_fem.fem.configure_camera_interfaces = Mock()
         self.test_fem.fem.connect = Mock()
         self.test_fem.fem.connect_hardware()
-        self.test_fem.fem.connect.assert_called()
+        self.test_fem.fem.configure_camera_interfaces.assert_called_once_with()
+        # connect() runs later in the chain (setup_farm_mode), not directly
+        self.test_fem.fem.connect.assert_not_called()
+        assert self.test_fem.fem.hardware_busy is True
+        assert self.test_fem.fem.hardware_connected is True
 
     def test_connect_hardware_already_connected_fails(self):
         """Test that connecting with connection already established is handled."""

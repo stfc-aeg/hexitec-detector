@@ -875,16 +875,9 @@ class HexitecFem():
         try:
             self.hardware_busy = True
             self.hardware_connected = True
-            # Configure control, data lines unless already configured
-            # - Insist Control interface configured on every connect
-            if self.parent.cold_start:
-                # Configure Control, Camera interfaces
-                self.configure_camera_interfaces()
-                self.parent.cold_start = True
-            else:
-                self.connect()
-                # Power up the VSRs
-                self.power_up_modules()
+            # Configure Control, Camera interfaces on every connect; the chain then
+            # configures the data lanes and farm mode, connects and powers up the VSRs
+            self.configure_camera_interfaces()
         except HexitecFemError as e:
             self.flag_error("Connection Error", str(e))
             self.hardware_connected = False
