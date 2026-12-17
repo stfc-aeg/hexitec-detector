@@ -321,6 +321,8 @@ class HexitecFem():
     def prepare_farm_mode(self):
         """Load and verify farm mode parameters."""
         configOK = True
+        # Not prepared until loaded and verified successfully (again)
+        self.farm_mode_prepared = False
         try:
             self.load_farm_mode_json_parameters()
             # Avoid verification, if unit testing..
@@ -377,10 +379,26 @@ class HexitecFem():
 
             self._set_status_message("Setting Data Lane 1..")
             IOLoop.instance().call_later(2, self.setup_data_lane_1)
-        except socket_error as e:
+        except Exception as e:
+            self._connect_chain_failed("Setup Control", e)
+
+    def _connect_chain_failed(self, stage, e):
+        """Recover from a failure in a scheduled step of the connect or initialise chain.
+
+        Those steps run as IOLoop callbacks, so an exception escaping them would leave
+        hardware_busy (and, while connecting, hardware_connected) set, blocking every
+        command including disconnect. Flag the error (software state becomes "Error",
+        unless Interlocked) and clear the flags so the user can clear the error and retry.
+
+        While connecting (connect_only_once still True) there is no usable connection, so
+        hardware_connected is cleared and the user can connect again. During initialise
+        the connection stays up, so the user can retry initialise or disconnect.
+        """
+        logging.exception("%s failed", stage)
+        self.flag_error(stage, str(e))
+        self.hardware_busy = False
+        if self.connect_only_once:
             self.hardware_connected = False
-            self.hardware_busy = False
-            self.flag_error("Setup Control", str(e))
 
     def setup_data_lane_1(self):    # pragma: no cover
         """Setup Data Lane 1's parameters."""
@@ -402,10 +420,8 @@ class HexitecFem():
                         qsfp_idx=1, lane=self.data1_lane)
             self._set_status_message("Setting Data Lane 2..")
             IOLoop.instance().call_later(2, self.setup_data_lane_2, Hex2x6CtrlRdma, ctrl_lane)
-        except socket_error as e:
-            self.hardware_connected = False
-            self.hardware_busy = False
-            self.flag_error("Setup Data Lane 1", str(e))
+        except Exception as e:
+            self._connect_chain_failed("Setup Data Lane 1", e)
 
     def setup_data_lane_2(self, Hex2x6CtrlRdma, ctrl_lane):     # pragma: no cover
         """Setup Data Lane 2's parameters."""
@@ -415,10 +431,8 @@ class HexitecFem():
                         qsfp_idx=1, lane=self.data2_lane)
             self._set_status_message("Configuring Farm Mode..")
             IOLoop.instance().call_later(2, self.setup_farm_mode, Hex2x6CtrlRdma, ctrl_lane)
-        except socket_error as e:
-            self.hardware_connected = False
-            self.hardware_busy = False
-            self.flag_error("Setup Data Lane 2", str(e))
+        except Exception as e:
+            self._connect_chain_failed("Setup Data Lane 2", e)
 
     def setup_farm_mode(self, Hex2x6CtrlRdma, ctrl_lane):   # pragma: no cover
         """Configure data lanes for Farm Mode."""
@@ -500,10 +514,8 @@ class HexitecFem():
                 self.connect_only_once = False
             else:
                 self.initialise_system()
-        except socket_error as e:
-            self.hardware_connected = False
-            self.hardware_busy = False
-            self.flag_error("Farm Mode Config failed", str(e))
+        except Exception as e:
+            self._connect_chain_failed("Farm Mode Config failed", e)
 
     def nxct_triggering_farm_mode_config(self, ip_addresses, macs, ports, frames_per_trigger):
         """Determine Farm Mode configuration, based on NXCT instances and frames per trigger.
@@ -817,16 +829,17 @@ class HexitecFem():
 
     def connect_hardware(self, msg=None):
         """Establish Hardware connection."""
+        if not self.farm_mode_prepared:
+            error = "Can't connect: farm mode parameters not loaded"
+            self.flag_error(error, "")
+            raise ParameterTreeError(error)
+        if self.hardware_connected:
+            error = "Connection already established"
+            self.flag_error(error, "")
+            raise ParameterTreeError(error)
+        else:
+            self._set_status_error("")
         try:
-            if not self.farm_mode_prepared:
-                self.parent.software_state = "Cold"
-                return
-            if self.hardware_connected:
-                error = "Connection already established"
-                self.flag_error(error, "")
-                raise ParameterTreeError(error)
-            else:
-                self._set_status_error("")
             self.hardware_busy = True
             self.hardware_connected = True
             # Configure control, data lines unless already configured
@@ -850,6 +863,11 @@ class HexitecFem():
             self.hardware_connected = False
             self.hardware_busy = False
             raise ParameterTreeError(f"Connection Socket Error: {e}")
+        except Exception as e:
+            self.flag_error("Connection Error", str(e))
+            self.hardware_connected = False
+            self.hardware_busy = False
+            raise ParameterTreeError(f"Connection Error: {e}")
 
     def power_up_modules(self):
         """Power up and enable VSRs."""
@@ -976,7 +994,13 @@ class HexitecFem():
         logging.debug("Modules Enabled")
         self._set_status_message("VSRs booted")
         self.hardware_busy = False
-        self.parent.daq.commit_configuration()
+        try:
+            self.parent.daq.commit_configuration()
+        except Exception as e:
+            # Connected and powered, but FPs not configured: stay connected so the user
+            # can clear the error and disconnect or retry
+            self._connect_chain_failed("Configuring frame processors after connect", e)
+            return
         self.parent.software_state = "Idle"
 
     def cam_disconnect(self):

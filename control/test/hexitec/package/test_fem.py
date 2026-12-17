@@ -17,6 +17,7 @@ from socket import error as socket_error
 from datetime import datetime
 from datetime import timezone
 import socket
+import struct
 
 from unittest.mock import Mock, call, patch, mock_open, MagicMock
 import hexitec.ALL_RDMA_REGISTERS as HEX_REGISTERS
@@ -452,11 +453,114 @@ class TestFem(unittest.TestCase):
         assert self.test_fem.fem.hardware_busy is False
 
     def test_connect_hardware_without_farm_mode_prepped(self):
-        """Test that connecting without farm mode established isn't allowed."""
-        self.test_fem.fem.parent.software_state = "Nowt"
+        """Test that connecting without farm mode established is refused with an error."""
+        self.test_fem.fem.parent.software_state = "Connecting"
         self.test_fem.fem.farm_mode_prepared = False
-        self.test_fem.fem.connect_hardware()
-        assert self.test_fem.fem.parent.software_state == "Cold"
+        self.test_fem.fem.hardware_connected = False
+        self.test_fem.fem.hardware_busy = False
+        e = "Can't connect: farm mode parameters not loaded"
+        with pytest.raises(ParameterTreeError, match=e):
+            self.test_fem.fem.connect_hardware()
+        assert self.test_fem.fem.parent.software_state == "Error"
+        assert self.test_fem.fem._get_status_error() == e
+        assert self.test_fem.fem.hardware_connected is False
+        assert self.test_fem.fem.hardware_busy is False
+
+    def test_connect_hardware_handles_unexpected_exception(self):
+        """Test that any exception while connecting clears the busy and connected flags."""
+        self.test_fem.fem.hardware_connected = False
+        self.test_fem.fem.configure_camera_interfaces = Mock(side_effect=RuntimeError("boom"))
+        with pytest.raises(ParameterTreeError, match="Connection Error: boom"):
+            self.test_fem.fem.connect_hardware()
+        assert self.test_fem.fem.parent.software_state == "Error"
+        assert self.test_fem.fem.hardware_connected is False
+        assert self.test_fem.fem.hardware_busy is False
+
+    def test_connect_chain_failed_while_connecting(self):
+        """Test a failure while connecting leaves the system disconnected and not busy."""
+        self.test_fem.fem.connect_only_once = True
+        self.test_fem.fem.hardware_connected = True
+        self.test_fem.fem.hardware_busy = True
+        self.test_fem.fem._connect_chain_failed("Setup Data Lane 1", RuntimeError("boom"))
+        assert self.test_fem.fem.parent.software_state == "Error"
+        assert self.test_fem.fem._get_status_error() == "Setup Data Lane 1: boom"
+        assert self.test_fem.fem.hardware_connected is False
+        assert self.test_fem.fem.hardware_busy is False
+
+    def test_connect_chain_failed_while_initialising(self):
+        """Test a failure while initialising keeps the connection, so user can disconnect."""
+        self.test_fem.fem.connect_only_once = False
+        self.test_fem.fem.hardware_connected = True
+        self.test_fem.fem.hardware_busy = True
+        self.test_fem.fem._connect_chain_failed("Farm Mode Config failed", RuntimeError("boom"))
+        assert self.test_fem.fem.parent.software_state == "Error"
+        assert self.test_fem.fem.hardware_connected is True
+        assert self.test_fem.fem.hardware_busy is False
+
+    def test_connect_chain_failed_keeps_interlocked(self):
+        """Test a chain failure doesn't move the system out of Interlocked."""
+        self.test_fem.fem.parent.software_state = "Interlocked"
+        self.test_fem.fem.hardware_busy = True
+        self.test_fem.fem._connect_chain_failed("Setup Control", RuntimeError("boom"))
+        assert self.test_fem.fem.parent.software_state == "Interlocked"
+        assert self.test_fem.fem.hardware_busy is False
+
+    def _assert_connect_failed(self, stage):
+        assert self.test_fem.fem.parent.software_state == "Error"
+        assert self.test_fem.fem._get_status_error().startswith(stage)
+        assert self.test_fem.fem.hardware_connected is False
+        assert self.test_fem.fem.hardware_busy is False
+
+    def _start_connecting(self):
+        self.test_fem.fem.connect_only_once = True
+        self.test_fem.fem.hardware_connected = True
+        self.test_fem.fem.hardware_busy = True
+        self.test_fem.fem.parent.software_state = "Connecting"
+
+    def test_configure_control_with_multicast_handles_any_exception(self):
+        """Test an unexpected exception in this callback doesn't leave the system stuck."""
+        self._start_connecting()
+        ctrl_lane = Mock()
+        ctrl_lane.set_dst_mac.side_effect = ValueError("bad mac")
+        self.test_fem.fem.configure_control_with_multicast(Mock(), ctrl_lane)
+        self._assert_connect_failed("Setup Control")
+
+    @patch("hexitec.HexitecFem.UdpCore")
+    @patch("hexitec.HexitecFem.RdmaUDP")
+    def test_setup_data_lane_1_handles_any_exception(self, mock_RdmaUDP, mock_UdpCore):
+        """Test an unexpected exception in this callback doesn't leave the system stuck."""
+        self._start_connecting()
+        mock_UdpCore.return_value.set_filtering.side_effect = struct.error("short response")
+        self.test_fem.fem.setup_data_lane_1()
+        self._assert_connect_failed("Setup Data Lane 1")
+
+    @patch("hexitec.HexitecFem.UdpCore", side_effect=KeyError("lane"))
+    def test_setup_data_lane_2_handles_any_exception(self, mock_UdpCore):
+        """Test an unexpected exception in this callback doesn't leave the system stuck."""
+        self._start_connecting()
+        self.test_fem.fem.setup_data_lane_2(Mock(), Mock())
+        self._assert_connect_failed("Setup Data Lane 2")
+
+    def test_setup_farm_mode_handles_any_exception(self):
+        """Test an unexpected exception in this callback doesn't leave the system stuck."""
+        self._start_connecting()
+        self.test_fem.fem.data_lane1 = Mock()
+        self.test_fem.fem.data_lane1.set_dst_ip.side_effect = TypeError("bad ip")
+        self.test_fem.fem.data_lane2 = Mock()
+        self.test_fem.fem.setup_farm_mode(Mock(), Mock())
+        self._assert_connect_failed("Farm Mode Config failed")
+
+    def test_cam_connect_completed_handles_fp_configuration_exception(self):
+        """Test FP configuration failure after connecting flags error, stays connected."""
+        self.test_fem.fem.parent.daq.commit_configuration = Mock(side_effect=RuntimeError("fp"))
+        self.test_fem.fem.connect_only_once = False
+        self.test_fem.fem.hardware_connected = True
+        self.test_fem.fem.hardware_busy = True
+        self.test_fem.fem.parent.software_state = "Connecting"
+        self.test_fem.fem.cam_connect_completed()
+        assert self.test_fem.fem.parent.software_state == "Error"
+        assert self.test_fem.fem.hardware_connected is True
+        assert self.test_fem.fem.hardware_busy is False
 
     def test_prepare_farm_mode(self):
         """Test that function works okay."""
@@ -470,8 +574,10 @@ class TestFem(unittest.TestCase):
     def test_prepare_farm_mode_handles_error(self):
         """Test that function handles bad json parameter(s)."""
         self.test_fem.fem.load_farm_mode_json_parameters = Mock(side_effect=HexitecFemError(""))
+        self.test_fem.fem.farm_mode_prepared = True     # From an earlier, successful load
         rc = self.test_fem.fem.prepare_farm_mode()
         assert rc is False
+        assert self.test_fem.fem.farm_mode_prepared is False
 
     def test_load_farm_mode_json_parameters_handles_file_not_found(self):
         """Test that function handles file not found Exception."""
