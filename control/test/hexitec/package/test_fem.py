@@ -350,6 +350,23 @@ class TestFem(unittest.TestCase):
             self.test_fem.fem.configure_unconfigured_fps()
         self.test_fem.fem.flag_error.assert_called_with("Resending FP configuration failed", "boom")
 
+    def test_check_camera_control_link_passes_when_acknowledged(self):
+        """Test the control link check enables filtering with a response check."""
+        ctrl_lane = Mock()
+        self.test_fem.fem.check_camera_control_link(ctrl_lane)
+        ctrl_lane.set_filtering.assert_called_once_with(enable=True, response_check=True)
+
+    def test_check_camera_control_link_names_unreachable_camera(self):
+        """Test no reply (camera off, control fibre out) is reported as such, not as a lane error."""
+        ctrl_lane = Mock()
+        ctrl_lane.set_filtering.side_effect = OSError("timed out")
+        self.test_fem.fem.camera_ctrl_ip = "10.0.3.2"
+        self.test_fem.fem.camera_ctrl_port = 61648
+        with pytest.raises(HexitecFemError) as exc_info:
+            self.test_fem.fem.check_camera_control_link(ctrl_lane)
+        assert str(exc_info.value) == ("No reply from camera at 10.0.3.2:61648 (timed out); "
+                                       "check the camera is powered and its control link connected")
+
     def test_lookup_farm_target_macs_uses_matching_target(self):
         """Test each address gets the MAC paired with its IP, not the MAC at its own index."""
         fem = self.test_fem.fem
@@ -878,9 +895,22 @@ class TestFem(unittest.TestCase):
         self._start_connecting()
         mock_UdpCore.return_value.set_filtering.side_effect = struct.error("short response")
         self.test_fem.fem.setup_data_lane_1()
-        self._assert_connect_failed("Setup Data Lane 1")
+        # set_filtering is the first acknowledged write: reported as the control link stage
+        self._assert_connect_failed("Camera control link")
         mock_RdmaUDP.return_value.close.assert_called_once_with()
         assert self.test_fem.fem.data_lane1 is None
+
+    @patch("hexitec.HexitecFem.UdpCore")
+    @patch("hexitec.HexitecFem.RdmaUDP")
+    def test_setup_data_lane_1_reports_unreachable_camera(self, mock_RdmaUDP, mock_UdpCore):
+        """Test camera off or control fibre out is reported as the control link, not data lane 1."""
+        self._start_connecting()
+        self.test_fem.fem.camera_ctrl_ip = "10.0.3.2"
+        self.test_fem.fem.camera_ctrl_port = 61648
+        mock_UdpCore.return_value.set_filtering.side_effect = socket.error("timed out")
+        self.test_fem.fem.setup_data_lane_1()
+        self._assert_connect_failed("Camera control link: No reply from camera at 10.0.3.2:61648 (timed out)")
+        mock_RdmaUDP.return_value.close.assert_called_once_with()
 
     @patch("hexitec.HexitecFem.RdmaUDP", side_effect=socket.error("bind failed"))
     def test_setup_data_lane_1_handles_connection_failure(self, mock_RdmaUDP):

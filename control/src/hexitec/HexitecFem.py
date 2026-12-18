@@ -424,9 +424,24 @@ class HexitecFem():
         if rdma is not None:
             rdma.close()
 
+    def check_camera_control_link(self, ctrl_lane):
+        """Enable UDP filtering on the control lane: the first write the camera must acknowledge.
+
+        The multicast control configuration before it isn't acknowledged, so a camera that
+        is off or whose control link is disconnected first shows up here, as a timeout.
+        Raises HexitecFemError naming the camera's control address in that case.
+        """
+        try:
+            ctrl_lane.set_filtering(enable=True, response_check=True)
+        except socket_error as e:
+            raise HexitecFemError(
+                f"No reply from camera at {self.camera_ctrl_ip}:{self.camera_ctrl_port} ({e}); "
+                "check the camera is powered and its control link connected") from e
+
     def setup_data_lane_1(self):    # pragma: no cover
         """Setup Data Lane 1's parameters."""
         Hex2x6CtrlRdma = None
+        stage = "Setup Data Lane 1"
         try:
             # Connect with Control interface
             Hex2x6CtrlRdma = RdmaUDP(local_ip=self.server_ctrl_ip, local_port=self.server_ctrl_port,
@@ -435,7 +450,9 @@ class HexitecFem():
             ctrl_lane = \
                 UdpCore(Hex2x6CtrlRdma, ctrl_flag=True, iface_name=self.control_interface,
                         qsfp_idx=self.control_qsfp_idx, lane=self.control_lane)
-            ctrl_lane.set_filtering(enable=True, response_check=True)
+            stage = "Camera control link"
+            self.check_camera_control_link(ctrl_lane)
+            stage = "Setup Data Lane 1"
             time.sleep(0.001)
             ctrl_lane.set_arp_timeout_length()
             time.sleep(0.001)
@@ -447,7 +464,7 @@ class HexitecFem():
             IOLoop.instance().call_later(2, self.setup_data_lane_2, Hex2x6CtrlRdma, ctrl_lane)
         except Exception as e:
             self._close_setup_rdma(Hex2x6CtrlRdma)
-            self._connect_chain_failed("Setup Data Lane 1", e)
+            self._connect_chain_failed(stage, e)
 
     def setup_data_lane_2(self, Hex2x6CtrlRdma, ctrl_lane):     # pragma: no cover
         """Setup Data Lane 2's parameters."""
