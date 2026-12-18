@@ -809,6 +809,14 @@ class HexitecDAQ():
             configured.append(config_status is not None)
         return configured
 
+    def unconfigured_frame_processors(self):
+        """Return the indices of connected FPs that have no plugin chain configured."""
+        unconfigured = []
+        for index, status in enumerate(self.get_adapter_status("fp")):
+            if status.get("connected") is True and status.get("plugins") is None:
+                unconfigured.append(index)
+        return unconfigured
+
     def get_adapter_status(self, adapter):
         """Get status from adapter."""
         if not self.is_initialised:

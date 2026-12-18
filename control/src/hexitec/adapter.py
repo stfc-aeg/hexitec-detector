@@ -828,6 +828,8 @@ class Hexitec():
 
             # Check Odin data ready, following configuration committed above
             self.daq.prepare_odin()
+            # All FRs connected: check the farm mode LUTs include them all
+            self.fem.check_farm_mode_receivers("acquire data")
 
             self.total_delay = 0
             self.number_frames_to_request = self.number_frames

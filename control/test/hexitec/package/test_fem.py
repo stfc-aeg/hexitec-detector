@@ -7,6 +7,7 @@ Christian Angelsen, STFC Detector Systems Software Group
 import asyncio
 import unittest
 import pytest
+import re
 import os
 import time
 
@@ -156,6 +157,174 @@ class TestFem(unittest.TestCase):
         addresses, ports = self.test_fem.fem.extract_frame_receiver_interfaces(value)
         assert addresses == ['192.168.0.27', '130.246.17.170']
         assert ports == [61649, 61651]
+
+    def test_extract_frame_receiver_interfaces_skips_disconnected_fr(self):
+        """Test a stopped FR, whose last config the fr adapter still holds, is left out."""
+        value = [
+            {"rx_address": "10.0.1.1", "rx_ports": "61649"},
+            {"rx_address": "10.0.1.2", "rx_ports": "61650"},
+            {"rx_address": "10.0.1.3", "rx_ports": "61651"}
+        ]
+        self.test_fem.fem.parent.operating_mode = "NXCT"
+        addresses, ports = self.test_fem.fem.extract_frame_receiver_interfaces(value, [True, False, True])
+        assert addresses == ["10.0.1.1", "10.0.1.3"]
+        assert ports == [61649, 61651]
+
+    def test_extract_frame_receiver_interfaces_skips_disconnected_fr_epac(self):
+        """Test a stopped FR's whole rx_address_list is left out in EPAC mode."""
+        value = [
+            {"rx_address_list": "10.0.1.1,10.0.2.1", "rx_ports": "61649,61649"},
+            {"rx_address_list": "10.0.1.2,10.0.2.2", "rx_ports": "61650,61650"}
+        ]
+        self.test_fem.fem.parent.operating_mode = "EPAC"
+        addresses, ports = self.test_fem.fem.extract_frame_receiver_interfaces(value, [False, True])
+        assert addresses == ["10.0.1.2", "10.0.2.2"]
+        assert ports == [61650, 61650]
+
+    def test_extract_frame_receiver_interfaces_ignores_unusable_status(self):
+        """Test connection flags that aren't booleans (status unavailable) don't exclude FRs."""
+        value = [{"rx_address": "10.0.1.1", "rx_ports": "61649"}]
+        self.test_fem.fem.parent.operating_mode = "NXCT"
+        addresses, _ = self.test_fem.fem.extract_frame_receiver_interfaces(
+            value, [{"Error": "Adapter fr not found"}])
+        assert addresses == ["10.0.1.1"]
+
+    def test_extract_frame_receiver_interfaces_raises_if_none_connected(self):
+        """Test an error is raised, rather than an empty LUT written, when no FR is usable."""
+        value = [{"rx_address": "10.0.1.1", "rx_ports": "61649"}, None]
+        self.test_fem.fem.parent.operating_mode = "NXCT"
+        with pytest.raises(HexitecFemError, match="no connected frame receivers"):
+            self.test_fem.fem.extract_frame_receiver_interfaces(value, [False, False])
+
+    def test_select_frame_receivers(self):
+        """Test FRs never connected (no config) or reported disconnected aren't selected."""
+        fr = [{"rx_address": "10.0.1.1"}, None, {"rx_address": "10.0.1.3"}, {"rx_address": "10.0.1.4"}]
+        assert self.test_fem.fem.select_frame_receivers(fr, [True, False, False, True]) == [0, 3]
+        assert self.test_fem.fem.select_frame_receivers(fr) == [0, 2, 3]
+
+    def test_describe_missing_data_path_complete(self):
+        """Test no warning when every FR is in farm mode and every FP connected."""
+        fr = [{"rx_address": "10.0.1.1"}, {"rx_address": "10.0.1.2"}]
+        assert self.test_fem.fem.describe_missing_data_path(fr, [0, 1], [True, True]) == ""
+
+    def test_describe_missing_data_path_names_missing_frs_and_fps(self):
+        """Test the warning names stopped FRs (with cached address), never-seen FRs and FPs."""
+        fr = [{"rx_address": "10.0.1.1"}, {"rx_address": "10.0.1.2"}, None]
+        warning = self.test_fem.fem.describe_missing_data_path(fr, [0], [True, False, True])
+        assert warning == ("Data path incomplete: FR(s) 1 (10.0.1.2), 2 not connected; "
+                           "FP(s) 1 not connected. Restart them and Initialise before acquiring")
+
+    def test_describe_missing_data_path_ignores_unusable_fp_status(self):
+        """Test FP status that isn't a boolean (status unavailable) isn't reported missing."""
+        fr = [{"rx_address": "10.0.1.1"}]
+        assert self.test_fem.fem.describe_missing_data_path(fr, [0], [{"Error": "x"}]) == ""
+
+    def test_check_farm_mode_receivers_skipped_before_farm_mode(self):
+        """Test the acquire check does nothing until farm mode has been set up."""
+        self.test_fem.fem.farm_mode_receivers = None
+        self.test_fem.fem.parent.daq.get_connection_status = Mock(return_value=[True, True])
+        self.test_fem.fem.check_farm_mode_receivers("acquire data")
+
+    def test_check_farm_mode_receivers_passes_when_all_included(self):
+        """Test the acquire check passes when the LUTs include every FR."""
+        self.test_fem.fem.farm_mode_receivers = [0, 1]
+        self.test_fem.fem.parent.daq.get_connection_status = Mock(return_value=[True, True])
+        self.test_fem.fem.check_farm_mode_receivers("acquire data")
+
+    def test_check_farm_mode_receivers_refuses_when_fr_excluded(self):
+        """Test the acquire check refuses, naming the FR, when the LUTs leave one out."""
+        self.test_fem.fem.farm_mode_receivers = [0, 2]
+        self.test_fem.fem.parent.daq.get_connection_status = Mock(return_value=[True, True, True])
+        self.test_fem.fem.flag_error = Mock()
+        error = "Can't acquire data, farm mode LUTs exclude FR(s) 1; Initialise to include them"
+        with pytest.raises(ParameterTreeError, match=re.escape(error)):
+            self.test_fem.fem.check_farm_mode_receivers("acquire data")
+        self.test_fem.fem.flag_error.assert_called_with(error, "")
+
+    def test_with_data_path_warning(self):
+        """Test any data path warning is appended to a status message."""
+        self.test_fem.fem.data_path_warning = ""
+        assert self.test_fem.fem._with_data_path_warning("VSRs booted") == "VSRs booted"
+        self.test_fem.fem.data_path_warning = "Data path incomplete: x."
+        assert self.test_fem.fem._with_data_path_warning("VSRs booted") == \
+            "VSRs booted Data path incomplete: x."
+
+    def test_configure_unconfigured_fps_resends_configuration(self):
+        """Test the FP configuration is resent when a connected FP has none."""
+        daq = self.test_fem.fem.parent.daq
+        with patch.object(daq, "unconfigured_frame_processors", Mock(return_value=[1])), \
+                patch.object(daq, "commit_configuration", Mock()) as mock_commit:
+            self.test_fem.fem.configure_unconfigured_fps()
+        mock_commit.assert_called_once()
+
+    def test_configure_unconfigured_fps_leaves_configured_fps(self):
+        """Test nothing is resent when every connected FP is configured."""
+        daq = self.test_fem.fem.parent.daq
+        with patch.object(daq, "unconfigured_frame_processors", Mock(return_value=[])), \
+                patch.object(daq, "commit_configuration", Mock()) as mock_commit:
+            self.test_fem.fem.configure_unconfigured_fps()
+        mock_commit.assert_not_called()
+
+    def test_configure_unconfigured_fps_flags_failure(self):
+        """Test a failure resending the FP configuration is flagged, not raised."""
+        daq = self.test_fem.fem.parent.daq
+        self.test_fem.fem.flag_error = Mock()
+        with patch.object(daq, "unconfigured_frame_processors", Mock(return_value=[0])), \
+                patch.object(daq, "commit_configuration", Mock(side_effect=Exception("boom"))):
+            self.test_fem.fem.configure_unconfigured_fps()
+        self.test_fem.fem.flag_error.assert_called_with("Resending FP configuration failed", "boom")
+
+    def _run_setup_farm_mode(self, fr_connected, fp_connected):
+        """Run setup_farm_mode (Initialise path) against three NXCT FRs with the given flags."""
+        fem = self.test_fem.fem
+        fem.connect_only_once = False
+        fem.initialise_system = Mock()
+        fem.data_lane1 = Mock()
+        fem.data_lane2 = Mock()
+        fem.triggering_mode = "none"
+        fem.parent.operating_mode = "NXCT"
+        fem.farm_target_ip = ["10.0.1.1", "10.0.1.2", "10.0.1.3"]
+        fem.farm_target_mac = ["aa:00", "aa:01", "aa:02"]
+        fr = [{"rx_address": ip, "rx_ports": str(61649 + i)} for i, ip in enumerate(fem.farm_target_ip)]
+        flags = {"fr": fr_connected, "fp": fp_connected}
+        daq = fem.parent.daq
+        with patch.object(daq, "get_adapter_config", Mock(return_value=fr)), \
+                patch.object(daq, "get_connection_status", Mock(side_effect=lambda a: flags[a])), \
+                patch("hexitec.HexitecFem.time"), patch("logging.warning") as mock_log:
+            fem.setup_farm_mode(Mock(), Mock())
+        return mock_log
+
+    def test_setup_farm_mode_warns_and_records_missing_fr(self):
+        """Test a FR down at Connect/Initialise is warned about and left out of the LUTs."""
+        mock_log = self._run_setup_farm_mode([True, False, True], [True, True, True])
+        fem = self.test_fem.fem
+        assert fem.farm_mode_receivers == [0, 2]
+        assert fem.data_path_warning.startswith("Data path incomplete: FR(s) 1 (10.0.1.2) not connected")
+        mock_log.assert_called_with(fem.data_path_warning)
+        fem.initialise_system.assert_called_once()
+
+    def test_setup_farm_mode_complete_data_path(self):
+        """Test no warning, and every FR recorded, when the data path is complete."""
+        mock_log = self._run_setup_farm_mode([True, True, True], [True, True, True])
+        assert self.test_fem.fem.farm_mode_receivers == [0, 1, 2]
+        assert self.test_fem.fem.data_path_warning == ""
+        mock_log.assert_not_called()
+
+    def test_stopped_fr_restarted_needs_initialise_before_acquire(self):
+        """Test the scenario: FR down at Connect, restarted, refused until Initialise."""
+        fem = self.test_fem.fem
+        fem.flag_error = Mock()
+        # Connect with FR 1 down: left out of the LUTs
+        self._run_setup_farm_mode([True, False, True], [True, True, True])
+        # FR 1 restarted: all connected, but the LUTs still leave it out
+        with patch.object(fem.parent.daq, "get_connection_status", Mock(return_value=[True, True, True])):
+            with pytest.raises(ParameterTreeError, match="exclude FR\\(s\\) 1"):
+                fem.check_farm_mode_receivers("acquire data")
+        # Initialise rebuilds the LUTs with it, and acquire is allowed
+        self._run_setup_farm_mode([True, True, True], [True, True, True])
+        with patch.object(fem.parent.daq, "get_connection_status", Mock(return_value=[True, True, True])):
+            fem.check_farm_mode_receivers("acquire data")
+        assert fem.data_path_warning == ""
 
     def test_lookup_farm_target_macs_uses_matching_target(self):
         """Test each address gets the MAC paired with its IP, not the MAC at its own index."""
@@ -1668,8 +1837,11 @@ class TestFem(unittest.TestCase):
         self.test_fem.fem.x10g_rdma.udp_rdma_write = Mock()
         self.test_fem.fem.x10g_rdma.udp_rdma_read = Mock()
         self.test_fem.fem.x10g_rdma.udp_rdma_read.return_value = [255]
+        self.test_fem.fem.configure_unconfigured_fps = Mock()
         await self.test_fem.fem.initialise_system()
         assert self.test_fem.fem.parent.software_state == "Ready"
+        # A FP restarted since Connect gets its configuration back
+        self.test_fem.fem.configure_unconfigured_fps.assert_called_once()
 
     @patch('hexitec_vsr.VsrModule')
     @async_test

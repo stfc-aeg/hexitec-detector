@@ -473,6 +473,17 @@ class TestDAQ(unittest.TestCase):
             instance = mock_loop.instance()
             instance.call_later.assert_called_with(0.3, self.test_daq.daq.acquisition_check_loop)
 
+    def test_unconfigured_frame_processors(self):
+        """Test only connected FPs without a plugin chain are reported."""
+        statuses = [
+            {"connected": True, "plugins": {"names": ["hdf"]}},
+            {"connected": True},
+            {"connected": False},
+            {"Error": "Adapter fp not found"}
+        ]
+        with patch.object(self.test_daq.daq, "get_adapter_status", Mock(return_value=statuses)):
+            assert self.test_daq.daq.unconfigured_frame_processors() == [1]
+
     def test_prepare_daq_clears_stale_shutdown_request(self):
         """Test a stop request left from the previous acquisition can't end the next one."""
         with patch("hexitec.HexitecDAQ.IOLoop"):

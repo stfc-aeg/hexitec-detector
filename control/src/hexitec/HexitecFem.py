@@ -225,6 +225,10 @@ class HexitecFem():
         self.data_lane1 = None
         self.data_lane2 = None
         self.farm_mode_targets = None
+        # FR indices in the current farm mode LUTs (None until farm mode set up), and a
+        #  warning naming any FR/FP missing when they were built
+        self.farm_mode_receivers = None
+        self.data_path_warning = ""
         self.verify_parameters = True
         self.connect_only_once = True
 
@@ -484,7 +488,13 @@ class HexitecFem():
             time.sleep(0.001)
 
             fr = self.parent.daq.get_adapter_config("fr")
-            addresses, ports = self.extract_frame_receiver_interfaces(fr)
+            fr_connected = self.parent.daq.get_connection_status("fr")
+            fp_connected = self.parent.daq.get_connection_status("fp")
+            receivers = self.select_frame_receivers(fr, fr_connected)
+            self.data_path_warning = self.describe_missing_data_path(fr, receivers, fp_connected)
+            if self.data_path_warning:
+                logging.warning(self.data_path_warning)
+            addresses, ports = self.extract_frame_receiver_interfaces(fr, fr_connected)
 
             macs = self.lookup_farm_target_macs(addresses)
 
@@ -521,6 +531,8 @@ class HexitecFem():
             self.data_lane2.set_lut_mode()
             # Close before connect() binds x10g_rdma to the same local port
             self._close_setup_rdma(Hex2x6CtrlRdma)
+            # LUTs written: record which FRs they include, for the acquire check
+            self.farm_mode_receivers = receivers
 
             if self.connect_only_once:
                 self.connect()
@@ -678,8 +690,91 @@ class HexitecFem():
                 lut1.append(entries[i])
         return lut1, lut2
 
-    def extract_frame_receiver_interfaces(self, frame_receivers):
-        """Extract frame receiver addresses and ports from the frame receivers list."""
+    def select_frame_receivers(self, frame_receivers, connected=None):
+        """Return the indices of the frame receivers to include in farm mode.
+
+        frame_receivers is the fr adapter's config list. A FR that has never connected has
+        no config (None), but the adapter keeps the last config of a FR that has since
+        stopped, so connected (the fr adapter's per-FR status/connected flags) is used to
+        leave stopped FRs out. Flags that aren't False (e.g. status unavailable) are ignored.
+        """
+        selected = []
+        for index, instance in enumerate(frame_receivers):
+            if instance is None:
+                continue
+            if connected is not None and index < len(connected) and connected[index] is False:
+                continue
+            selected.append(index)
+        return selected
+
+    def describe_missing_data_path(self, frame_receivers, receivers, fp_connected):
+        """Return a warning naming FRs left out of farm mode and FPs not connected, or "".
+
+        Every client in the fr/fp adapters' configuration is expected. A FR is named by its
+        index, with its rx address when the adapter has a (possibly cached) config for it.
+        """
+        missing_frs = []
+        for index, instance in enumerate(frame_receivers):
+            if index not in receivers:
+                address = instance.get("rx_address") if isinstance(instance, dict) else None
+                missing_frs.append(f"{index} ({address})" if address else f"{index}")
+        missing_fps = [str(index) for index, connected in enumerate(fp_connected) if connected is False]
+        if not (missing_frs or missing_fps):
+            return ""
+        parts = []
+        if missing_frs:
+            parts.append(f"FR(s) {', '.join(missing_frs)} not connected")
+        if missing_fps:
+            parts.append(f"FP(s) {', '.join(missing_fps)} not connected")
+        return (f"Data path incomplete: {'; '.join(parts)}. "
+                "Restart them and Initialise before acquiring")
+
+    def check_farm_mode_receivers(self, action):
+        """Refuse to action if the farm mode LUTs leave out any frame receiver.
+
+        The LUTs are built at Connect/Initialise from the FRs connected then. A FR restarted
+        since is connected (so prepare_odin passes) but gets no data until Initialise
+        rebuilds the LUTs. Skipped until farm mode has been set up.
+        """
+        if self.farm_mode_receivers is None:
+            return
+        fr_connected = self.parent.daq.get_connection_status("fr")
+        excluded = [str(index) for index in range(len(fr_connected))
+                    if index not in self.farm_mode_receivers]
+        if excluded:
+            error = (f"Can't {action}, farm mode LUTs exclude FR(s) {', '.join(excluded)}; "
+                     "Initialise to include them")
+            self.flag_error(error, "")
+            raise ParameterTreeError(error)
+
+    def _with_data_path_warning(self, message):
+        """Append any data path warning to a status message."""
+        if self.data_path_warning:
+            return f"{message} {self.data_path_warning}"
+        return message
+
+    def configure_unconfigured_fps(self):
+        """Resend the FP configuration if any connected FP has none (e.g. restarted).
+
+        The FP configuration is sent at Connect and when settings change, but a restarted
+        FP comes back without its plugin chain. Called at the end of Initialise.
+        """
+        try:
+            unconfigured = self.parent.daq.unconfigured_frame_processors()
+            if unconfigured:
+                logging.info("FP(s) %s not configured, resending FP configuration",
+                             ", ".join(str(index) for index in unconfigured))
+                self.parent.daq.commit_configuration()
+        except Exception as e:
+            logging.exception("Resending FP configuration failed")
+            self.flag_error("Resending FP configuration failed", str(e))
+
+    def extract_frame_receiver_interfaces(self, frame_receivers, connected=None):
+        """Extract frame receiver addresses and ports from the frame receivers list.
+
+        Only the frame receivers chosen by select_frame_receivers() are included.
+        Raises HexitecFemError if no frame receiver remains.
+        """
         # Extract IP address from rx_address entries, unless EPAC operating mode,
         #  then extract from rx_address_list entries
         rx_address = "rx_address"
@@ -687,11 +782,12 @@ class HexitecFem():
             rx_address = "rx_address_list"
         addresses = []
         ports = []
-        for instance in frame_receivers:
-            if instance is None:
-                continue
+        for index in self.select_frame_receivers(frame_receivers, connected):
+            instance = frame_receivers[index]
             addresses = self.extract_entries_from_string(instance.get(rx_address, None), addresses)
             ports = self.extract_entries_from_string(instance.get("rx_ports", None), ports)
+        if not addresses:
+            raise HexitecFemError("Farm Mode: no connected frame receivers")
         # Convert ports from list of strings, to list of integers
         ports = list(map(int, ports))
         return addresses, ports
@@ -1039,7 +1135,7 @@ class HexitecFem():
     def cam_connect_completed(self):
         """Complete VSRs boot up."""
         logging.debug("Modules Enabled")
-        self._set_status_message("VSRs booted")
+        self._set_status_message(self._with_data_path_warning("VSRs booted"))
         self.hardware_busy = False
         try:
             self.parent.daq.commit_configuration()
@@ -1533,9 +1629,11 @@ class HexitecFem():
             self.x10g_rdma.udp_rdma_write(address=0x1c, data=0x1, burst_len=1)
             logging.debug("fpga state machine enabled")
 
-            self._set_status_message("Initialisation completed. VSRs configured.")
+            self._set_status_message(
+                self._with_data_path_warning("Initialisation completed. VSRs configured."))
             self.parent.software_state = "Ready"
             self.system_initialised = True
+            self.configure_unconfigured_fps()
         except HexitecFemError as e:
             self.flag_error("Failed to initialise camera", str(e))
         except OSError as e:

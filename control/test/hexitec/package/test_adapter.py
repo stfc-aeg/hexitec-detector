@@ -1114,6 +1114,21 @@ class TestDetector(unittest.TestCase):
         assert exc_info.value.args[0] == error
         self.test_adapter.detector.fem.check_system_initialised.assert_called_with("acquire data")
 
+    def test_detector_start_acquisition_refuses_when_luts_exclude_fr(self):
+        """Test acquire is refused when the farm mode LUTs leave out a (restarted) FR."""
+        self.test_adapter.detector.adapters = self.test_adapter.adapters
+        self.test_adapter.detector.daq.configure_mock(in_progress=False)
+        self.test_adapter.detector.fem.check_hardware_ready = Mock()
+        self.test_adapter.detector.fem.check_system_initialised = Mock()
+        self.test_adapter.detector.daq.prepare_odin = Mock()
+        error = "Can't acquire data, farm mode LUTs exclude FR(s) 1; Initialise to include them"
+        self.test_adapter.detector.fem.check_farm_mode_receivers = Mock(side_effect=ParameterTreeError(error))
+        with patch("hexitec.adapter.IOLoop") as mock_loop:
+            with pytest.raises(ParameterTreeError, match="exclude FR"):
+                self.test_adapter.detector.start_acquisition("")
+            mock_loop.instance().add_callback.assert_not_called()
+        self.test_adapter.detector.fem.check_farm_mode_receivers.assert_called_with("acquire data")
+
     def test_detector_start_acquisition_prevents_new_acquisition_whilst_one_in_progress(self):
         """Test adapter won't start acquisition whilst one already in progress."""
         self.test_adapter.detector.daq.configure_mock(
