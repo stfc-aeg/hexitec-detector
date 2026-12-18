@@ -487,6 +487,142 @@ class TestArchiver(unittest.TestCase):
     def test_queue_dir_defaults_to_local_dir(self):
         self.assertEqual(self.archiver.queue_dir, '/tmp')
 
+    def test_check_destination_writable(self):
+        with tempfile.TemporaryDirectory() as local_dir:
+            self.archiver.local_dir = local_dir
+            self.assertEqual(self.archiver.check_destination(), "")
+            self.assertEqual(os.listdir(local_dir), [])
+
+    def test_check_destination_missing_directory(self):
+        self.archiver.local_dir = '/nonexistent/hexitec'
+        self.assertIn("No such file or directory", self.archiver.check_destination())
+
+    def test_check_destination_full(self):
+        with patch('hexitec.archiver.os.fsync', side_effect=OSError(28, "No space left on device")):
+            self.assertIn("No space left on device", self.archiver.check_destination())
+
+    def test_destination_failure_classification(self):
+        self.archiver.check_destination = MagicMock(return_value="")
+        full = 'rsync: [receiver] write failed on "/data/f.h5": No space left on device (28)'
+        self.assertEqual(self.archiver.destination_failure([full]), full)
+        # Problems specific to one file are not the destination's fault
+        self.assertEqual(self.archiver.destination_failure(
+            ['rsync: [sender] link_stat "/data/f.h5" failed: No such file or directory (2)']), "")
+        self.assertEqual(self.archiver.destination_failure(
+            ['rsync: [receiver] open "/data/f.h5" failed: Permission denied (13)']), "")
+        self.assertEqual(self.archiver.destination_failure(['ssh: connect failed']), "")
+        self.archiver.check_destination.return_value = "[Errno 13] Permission denied"
+        self.assertEqual(self.archiver.destination_failure(['anything']),
+                         "[Errno 13] Permission denied")
+
+    def _mock_transfer_queue(self, full_path='server:/path/to/file_000000.h5'):
+        self.archiver.queue = MagicMock()
+        self.archiver.queue.get.return_value = full_path
+        self.archiver.queue.empty.side_effect = [False, False, True]
+        self.archiver._sleep_unless_stopped = MagicMock(return_value=True)
+        return full_path
+
+    @patch('hexitec.archiver.Archiver.execute_rsync_command')
+    @patch('hexitec.archiver.Archiver.is_server_accessible')
+    def test_archive_files_holds_queue_while_destination_unwritable(
+            self, mock_is_server_accessible, mock_execute_rsync_command):
+        mock_is_server_accessible.return_value = 0
+        mock_execute_rsync_command.return_value = (True, [], 0)
+        self._mock_transfer_queue()
+        self.archiver.check_destination = MagicMock(side_effect=["[Errno 13] Permission denied", ""])
+        self.archiver.archive_files()
+        # Nothing taken from the queue until the destination was writable again
+        self.archiver.queue.get.assert_called_once()
+        self.archiver._sleep_unless_stopped.assert_called_once_with(5.0)
+        self.assertEqual(len(self.archiver.errors_history), 1)
+        self.assertIn("Can't write to /tmp ([Errno 13] Permission denied)",
+                      self.archiver.errors_history[0][1])
+        self.assertIn("/tmp is writable again", self.archiver.log_messages[-2][1])
+        self.assertEqual(self.archiver.number_files_archived, 1)
+        self.assertEqual(self.archiver.destination_problem, "")
+        self.assertEqual(self.archiver.retry_delay, Archiver.DESTINATION_RETRY_FIRST)
+
+    @patch('hexitec.archiver.Archiver.execute_rsync_command')
+    @patch('hexitec.archiver.Archiver.is_server_accessible')
+    def test_archive_files_retries_file_in_place_on_destination_failure(
+            self, mock_is_server_accessible, mock_execute_rsync_command):
+        mock_is_server_accessible.return_value = 0
+        full = 'rsync: [receiver] write failed on "/tmp/f.h5": No space left on device (28)'
+        mock_execute_rsync_command.side_effect = [(False, [full], 11), (False, [full], 11),
+                                                  (True, [], 0)]
+        self._mock_transfer_queue()
+        self.archiver.queue.empty.side_effect = [False, True]
+        self.archiver.check_destination = MagicMock(return_value="")
+        self.archiver.archive_files()
+        self.archiver.queue.get.assert_called_once()
+        self.archiver.queue.put.assert_not_called()
+        self.assertEqual(mock_execute_rsync_command.call_count, 3)
+        # Backoff doubles, and one error is reported for the outage
+        self.assertEqual([c.args[0] for c in self.archiver._sleep_unless_stopped.call_args_list],
+                         [5.0, 10.0])
+        self.assertEqual(len(self.archiver.errors_history), 1)
+        self.archiver.queue.task_done.assert_called_once()
+        self.assertEqual(self.archiver.number_files_archived, 1)
+        self.assertEqual(self.archiver.number_files_failed, 0)
+        self.assertEqual(self.archiver.status, "Idle")
+
+    @patch('hexitec.archiver.Archiver.execute_rsync_command')
+    @patch('hexitec.archiver.Archiver.is_server_accessible')
+    def test_archive_files_drops_file_on_source_failure(self, mock_is_server_accessible,
+                                                        mock_execute_rsync_command):
+        mock_is_server_accessible.return_value = 0
+        mock_execute_rsync_command.return_value = (
+            False, ['rsync: [sender] link_stat "/x.h5" failed: No such file or directory (2)'], 23)
+        self._mock_transfer_queue()
+        self.archiver.queue.empty.side_effect = [False, True]
+        self.archiver.archive_files()
+        mock_execute_rsync_command.assert_called_once()
+        self.archiver._sleep_unless_stopped.assert_not_called()
+        self.assertEqual(self.archiver.number_files_failed, 1)
+        self.archiver.queue.task_done.assert_called_once()
+
+    @patch('hexitec.archiver.Archiver.execute_rsync_command')
+    @patch('hexitec.archiver.Archiver.is_server_accessible')
+    def test_archive_files_requeues_held_file_on_shutdown(self, mock_is_server_accessible,
+                                                          mock_execute_rsync_command):
+        mock_is_server_accessible.return_value = 0
+        full = 'rsync: [receiver] write failed on "/tmp/f.h5": Disk quota exceeded (122)'
+        mock_execute_rsync_command.return_value = (False, [full], 11)
+        full_path = self._mock_transfer_queue()
+        self.archiver.check_destination = MagicMock(return_value="")
+        self.archiver._sleep_unless_stopped.return_value = False
+        self.archiver.archive_files()
+        self.archiver.queue.put.assert_called_once_with(full_path)
+        self.archiver.queue.task_done.assert_not_called()
+        self.assertFalse(self.archiver.archiving_in_progress)
+
+    def test_archive_files_stops_waiting_for_destination_on_shutdown(self):
+        self._mock_transfer_queue()
+        self.archiver.check_destination = MagicMock(return_value="read-only file system")
+        self.archiver._sleep_unless_stopped.return_value = False
+        self.archiver.archive_files()
+        self.archiver.queue.get.assert_not_called()
+        self.archiver._sleep_unless_stopped.assert_called_once()
+
+    def test_wait_for_destination_backoff_is_capped(self):
+        self.archiver._sleep_unless_stopped = MagicMock(return_value=True)
+        for _ in range(8):
+            self.archiver.wait_for_destination("full")
+        delays = [c.args[0] for c in self.archiver._sleep_unless_stopped.call_args_list]
+        self.assertEqual(delays, [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0, 60.0])
+        self.assertEqual(len(self.archiver.errors_history), 1)
+        self.assertEqual(self.archiver.status, "Waiting for /tmp to be writable, retrying in 60 s")
+        self.assertEqual(self.archiver.get('destination_problem')['destination_problem'], "full")
+
+    @patch('hexitec.archiver.time.sleep')
+    def test_sleep_unless_stopped_wakes_on_shutdown(self, mock_sleep):
+        def shutdown(seconds):
+            self.archiver.background_task_enable = False
+
+        mock_sleep.side_effect = shutdown
+        self.assertFalse(self.archiver._sleep_unless_stopped(60))
+        mock_sleep.assert_called_once_with(0.1)
+
     def test_get_log_messages_with_last_message_timestamp(self):
         # Prepare errors_history with timestamps
         self.archiver.errors_history = [

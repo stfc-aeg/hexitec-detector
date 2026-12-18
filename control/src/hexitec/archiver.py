@@ -17,6 +17,7 @@ import glob
 import os
 import re
 import selectors
+import tempfile
 
 from threading import Thread
 from tornado.escape import json_decode
@@ -140,6 +141,14 @@ class Archiver():
     # Pause (s) after an unexpected error in the worker thread, so a persistent fault doesn't spin
     WORKER_ERROR_PAUSE = 1.0
 
+    # Retry delays (s) while the destination can't take files: doubling from first to max
+    DESTINATION_RETRY_FIRST = 5.0
+    DESTINATION_RETRY_MAX = 60.0
+    # Bytes written (and synced) to test the destination, so a full disk fails the test too
+    DESTINATION_PROBE_BYTES = 65536
+    # rsync receiver errors meaning the destination as a whole is out of space
+    DESTINATION_FULL_ERRORS = ("No space left on device", "Disk quota exceeded")
+
     def __init__(self, options):
         """Initialise the Archiver object.
 
@@ -177,6 +186,9 @@ class Archiver():
         self.filename_transferring = ""
         self.transfer_progress = ""
         self.archiving_in_progress = False
+        # Why the destination can't take files ("" when it can), and the next retry delay
+        self.destination_problem = ""
+        self.retry_delay = self.DESTINATION_RETRY_FIRST
         # Persistent Queue
         self.queue = Queue(self.queue_dir)
         self.qsize = self.queue.qsize
@@ -184,6 +196,7 @@ class Archiver():
         # Store all information in a parameter tree
         self.param_tree = ParameterTree({
             'bandwidth_limit': (lambda: self.bandwidth_limit, None),
+            'destination_problem': (lambda: self.destination_problem, None),
             'errors_history': (lambda: self.errors_history, None),
             'filename_transferring': (lambda: self.filename_transferring, None),
             'files_to_archive': (None, self.set_files_to_archive),
@@ -256,6 +269,12 @@ class Archiver():
         options = '-aP'
         resume = '--append'
         while self.background_task_enable and not self.queue.empty():
+            # Leave the queue untouched while the destination can't take files
+            problem = self.check_destination()
+            if problem:
+                if not self.wait_for_destination(problem):
+                    break
+                continue
             full_path = self.queue.get()
             try:
                 server, file = full_path.split(":")
@@ -276,19 +295,14 @@ class Archiver():
                 bwlimit = f"--bwlimit={self.bandwidth_limit}"
                 r_cmd.append(bwlimit)
             # logging.debug(f"DEBUG: Built rsync r_cmd: {r_cmd}. ")
-            logging.debug(f"Transferring from {server} file {file}")
-            bOK, errors, rc = self.execute_rsync_command(r_cmd)
-            # logging.debug(f" DEBUG rsync completed; bOK: {bOK} errors: {errors} rc: {rc}")
-            # Was rsync killed by stop_background_tasks()? Decided by the flag rather than
-            # rsync's return code: code 255 also means an ssh failure, which used to halt the
-            # worker for good
-            if not bOK and not self.background_task_enable:
-                # Put current entry back into the queue to prevent partial transfer
-                self.queue.put(full_path)
-                self.background_task_enable = False
+            result = self.transfer_file(full_path, r_cmd)
+            if result is None:
+                # Shutting down; the file is back in the queue
                 self.archiving_in_progress = False
                 return
+            bOK, errors = result
             if bOK:
+                self.destination_recovered()
                 self.flag_ok(f"Copied {server}:{file} to {local_dir}")
                 files_archived_this_time += 1
                 self.number_files_archived += 1
@@ -307,6 +321,94 @@ class Archiver():
             logging.warning(f"Couldn't archive {files_failed_this_time} file(s).")
         self.archiving_in_progress = False
         self.status = "Idle"
+
+    def transfer_file(self, full_path, r_cmd):
+        """Run rsync for one queued file, retrying while the destination can't take files.
+
+        Returns (bOK, errors), or None if the archiver is shutting down, in which case the file
+        has been put back in the queue.
+        """
+        while True:
+            logging.debug(f"Transferring {full_path}")
+            bOK, errors, rc = self.execute_rsync_command(r_cmd)
+            # logging.debug(f" DEBUG rsync completed; bOK: {bOK} errors: {errors} rc: {rc}")
+            # Was rsync killed by stop_background_tasks()? Decided by the flag rather than
+            # rsync's return code: code 255 also means an ssh failure, which used to halt the
+            # worker for good
+            if not bOK and not self.background_task_enable:
+                # Put current entry back into the queue to prevent partial transfer
+                self.queue.put(full_path)
+                return None
+            problem = "" if bOK else self.destination_failure(errors)
+            if not problem:
+                return bOK, errors
+            # The destination can't take files: hold on to this one and retry it, rather than
+            # dropping it or moving it behind later files (the run's meta file must still
+            # arrive after its data files)
+            if not self.wait_for_destination(problem):
+                self.queue.put(full_path)
+                return None
+
+    def check_destination(self):
+        """Return why local_dir can't take files, or "" if it can.
+
+        Writes and syncs a small temporary file, so an unwritable or missing directory, a
+        read-only filesystem and a full disk are all caught.
+        """
+        try:
+            with tempfile.TemporaryFile(dir=self.local_dir) as probe:
+                probe.write(bytes(self.DESTINATION_PROBE_BYTES))
+                probe.flush()
+                os.fsync(probe.fileno())
+        except OSError as e:
+            return str(e)
+        return ""
+
+    def destination_failure(self, errors):
+        """Return why a failed transfer is the destination's fault, or "" if it isn't.
+
+        Only these failures are retried. Anything else (source file missing, ssh failure, a
+        problem with one file at the destination) fails that file, as before, so it can't block
+        the queue.
+        """
+        problem = self.check_destination()
+        if problem:
+            return problem
+        for line in errors:
+            if "[receiver]" in line and any(e in line for e in self.DESTINATION_FULL_ERRORS):
+                return line
+        return ""
+
+    def wait_for_destination(self, problem):
+        """Record that the destination can't take files, then wait before retrying.
+
+        Reports the problem once per outage. Returns False if the archiver is shutting down.
+        """
+        if not self.destination_problem:
+            self.flag_error(f"Can't write to {self.local_dir} ({problem}); holding the queue "
+                            "and retrying until it's fixed")
+        self.destination_problem = problem
+        delay = self.retry_delay
+        self.retry_delay = min(delay * 2, self.DESTINATION_RETRY_MAX)
+        self.status = f"Waiting for {self.local_dir} to be writable, retrying in {delay:g} s"
+        return self._sleep_unless_stopped(delay)
+
+    def destination_recovered(self):
+        """Note that a transfer succeeded, ending any destination outage."""
+        if self.destination_problem:
+            self.flag_ok(f"{self.local_dir} is writable again, resuming transfers")
+            self.destination_problem = ""
+        self.retry_delay = self.DESTINATION_RETRY_FIRST
+
+    def _sleep_unless_stopped(self, seconds):
+        """Sleep, waking early if the archiver shuts down. Returns False if it is."""
+        deadline = time.monotonic() + seconds
+        while self.background_task_enable:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, 0.1))
+        return self.background_task_enable
 
     def _task_done(self):
         """Mark the current queue item done, tolerating persistqueue's task count being short.
