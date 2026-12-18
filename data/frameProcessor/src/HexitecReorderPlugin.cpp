@@ -12,6 +12,7 @@
 namespace FrameProcessor
 {
   const std::string HexitecReorderPlugin::CONFIG_DROPPED_PACKETS     = "packets_lost";
+  const std::string HexitecReorderPlugin::CONFIG_INCOMPLETE_FRAMES   = "incomplete_frames";
   const std::string HexitecReorderPlugin::CONFIG_SENSORS_LAYOUT      = "sensors_layout";
   const std::string HexitecReorderPlugin::CONFIG_FRAMES_PER_TRIGGER  = "frames_per_trigger";
   const std::string HexitecReorderPlugin::CONFIG_STORE_FRAME_TIMESTAMPS = "store_frame_timestamps";
@@ -22,6 +23,7 @@ namespace FrameProcessor
   HexitecReorderPlugin::HexitecReorderPlugin() :
       frames_per_trigger_(3),
       packets_lost_(0),
+      incomplete_frames_(0),
       store_frame_timestamps_(false)
   {
     // Setup logging for the class
@@ -75,7 +77,8 @@ namespace FrameProcessor
    * plugin supports the following configuration parameters:
    * 
    * - sensors_layout_str_  <=> sensors_layout
-   * - packets_lost_        <=> dropped_packets
+   * - packets_lost_        <=> packets_lost
+   * - incomplete_frames_   <=> incomplete_frames
    * - frames_per_trigger_  <=> frames_per_trigger
    *
    * \param[in] config - Reference to the configuration IpcMessage object.
@@ -93,6 +96,12 @@ namespace FrameProcessor
     if (config.has_param(HexitecReorderPlugin::CONFIG_DROPPED_PACKETS))
     {
       packets_lost_ = config.get_param<unsigned int>(HexitecReorderPlugin::CONFIG_DROPPED_PACKETS);
+    }
+
+    if (config.has_param(HexitecReorderPlugin::CONFIG_INCOMPLETE_FRAMES))
+    {
+      incomplete_frames_ =
+        config.get_param<unsigned int>(HexitecReorderPlugin::CONFIG_INCOMPLETE_FRAMES);
     }
 
     if (config.has_param(HexitecReorderPlugin::CONFIG_FRAMES_PER_TRIGGER))
@@ -115,6 +124,7 @@ namespace FrameProcessor
   	std::string base_str = get_name() + "/";
     reply.set_param(base_str + HexitecReorderPlugin::CONFIG_SENSORS_LAYOUT, sensors_layout_str_);
     reply.set_param(base_str + HexitecReorderPlugin::CONFIG_DROPPED_PACKETS, packets_lost_);
+    reply.set_param(base_str + HexitecReorderPlugin::CONFIG_INCOMPLETE_FRAMES, incomplete_frames_);
     reply.set_param(base_str + HexitecReorderPlugin::CONFIG_FRAMES_PER_TRIGGER, frames_per_trigger_);
     reply.set_param(base_str + HexitecReorderPlugin::CONFIG_STORE_FRAME_TIMESTAMPS, store_frame_timestamps_);
   }
@@ -130,6 +140,7 @@ namespace FrameProcessor
     LOG4CXX_DEBUG_LEVEL(3, logger_, "Status requested for HexitecReorderPlugin");
     status.set_param(get_name() + "/sensors_layout", sensors_layout_str_);
     status.set_param(get_name() + "/packets_lost", packets_lost_);
+    status.set_param(get_name() + "/incomplete_frames", incomplete_frames_);
     status.set_param(get_name() + "/frames_per_trigger", frames_per_trigger_);
     if (store_frame_timestamps_)
     {
@@ -139,13 +150,14 @@ namespace FrameProcessor
   }
 
   /**
-   * Reset process plugin statistics, i.e. counter of packets lost
+   * Reset process plugin statistics, i.e. counters of packets lost and incomplete frames
    */
   bool HexitecReorderPlugin::reset_statistics()
   {
     LOG4CXX_DEBUG_LEVEL(1, logger_, "Statistics reset requested for Reorder plugin")
-    // Reset packets lost counter
+    // Reset packets lost and incomplete frames counters
     packets_lost_ = 0;
+    incomplete_frames_ = 0;
     return true;
   }
 
@@ -175,7 +187,9 @@ namespace FrameProcessor
       LOG4CXX_ERROR(logger_, "Frame number " << hdr_ptr->frame_number << " has dropped " <<
         packets_lost << " packet(s)");
       packets_lost_ += packets_lost;
-      LOG4CXX_ERROR(logger_, "Total packets lost since startup " << packets_lost_);
+      incomplete_frames_++;
+      LOG4CXX_ERROR(logger_, "Total packets lost since startup " << packets_lost_
+        << ", in " << incomplete_frames_ << " incomplete frame(s)");
     }
   }
 

@@ -54,6 +54,8 @@ namespace FrameProcessor
     private:
       /** Configuration constant for clearing out dropped packet counters **/
       static const std::string CONFIG_DROPPED_PACKETS;
+      /** Configuration constant for clearing out the incomplete frames counter **/
+      static const std::string CONFIG_INCOMPLETE_FRAMES;
       /** Configuration constant for Hardware sensors **/
       static const std::string CONFIG_SENSORS_LAYOUT;
       /** Configuration constant for setting frame number **/
@@ -96,6 +98,8 @@ namespace FrameProcessor
       int image_pixels_;
       /** Packet loss counter **/
       int packets_lost_;
+      /** Count of frames received with packet(s) missing **/
+      unsigned int incomplete_frames_;
   
       int fem_pixels_per_rows_;
       int fem_pixels_per_columns_;
