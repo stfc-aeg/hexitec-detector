@@ -225,8 +225,8 @@ class HexitecFem():
         self.data_lane1 = None
         self.data_lane2 = None
         self.farm_mode_targets = None
-        # FR indices in the current farm mode LUTs (None until farm mode set up), and a
-        #  warning naming any FR/FP missing when they were built
+        # {FR index: (addresses, ports)} the current farm mode LUTs were built from (None
+        #  until farm mode set up), and a warning naming any FR/FP missing at the time
         self.farm_mode_receivers = None
         self.data_path_warning = ""
         self.verify_parameters = True
@@ -490,11 +490,11 @@ class HexitecFem():
             fr = self.parent.daq.get_adapter_config("fr")
             fr_connected = self.parent.daq.get_connection_status("fr")
             fp_connected = self.parent.daq.get_connection_status("fp")
-            receivers = self.select_frame_receivers(fr, fr_connected)
-            self.data_path_warning = self.describe_missing_data_path(fr, receivers, fp_connected)
+            self.data_path_warning = self.describe_missing_data_path(fr, fr_connected, fp_connected)
             if self.data_path_warning:
                 logging.warning(self.data_path_warning)
-            addresses, ports = self.extract_frame_receiver_interfaces(fr, fr_connected)
+            receivers = self.frame_receiver_lut_inputs(fr)
+            addresses, ports = self.extract_frame_receiver_interfaces(fr)
 
             macs = self.lookup_farm_target_macs(addresses)
 
@@ -513,6 +513,7 @@ class HexitecFem():
                     ips1, ips2, macs1, macs2, ports1, ports2 = \
                         self.epac_triggering_farm_mode_config(addresses, macs, ports, self.triggering_frames)
 
+            self.check_lane_luts(ips1, ips2)
             lut_entries = len(ips1)
             self.farm_mode_targets = lut_entries * 2
             logging.info("Farm mode LUT lane 1: %s", self.format_farm_mode_lut(ips1, macs1, ports1))
@@ -531,7 +532,7 @@ class HexitecFem():
             self.data_lane2.set_lut_mode()
             # Close before connect() binds x10g_rdma to the same local port
             self._close_setup_rdma(Hex2x6CtrlRdma)
-            # LUTs written: record which FRs they include, for the acquire check
+            # LUTs written: record what they were built from, for the acquire check
             self.farm_mode_receivers = receivers
 
             if self.connect_only_once:
@@ -690,32 +691,46 @@ class HexitecFem():
                 lut1.append(entries[i])
         return lut1, lut2
 
-    def select_frame_receivers(self, frame_receivers, connected=None):
-        """Return the indices of the frame receivers to include in farm mode.
+    def frame_receiver_interfaces(self, instance):
+        """Return one frame receiver's (addresses, ports) from its fr adapter config.
 
-        frame_receivers is the fr adapter's config list. A FR that has never connected has
-        no config (None), but the adapter keeps the last config of a FR that has since
-        stopped, so connected (the fr adapter's per-FR status/connected flags) is used to
-        leave stopped FRs out. Flags that aren't False (e.g. status unavailable) are ignored.
+        Addresses come from rx_address, or rx_address_list in EPAC operating mode.
         """
-        selected = []
-        for index, instance in enumerate(frame_receivers):
-            if instance is None:
-                continue
-            if connected is not None and index < len(connected) and connected[index] is False:
-                continue
-            selected.append(index)
-        return selected
+        rx_address = "rx_address_list" if self.parent.operating_mode == "EPAC" else "rx_address"
+        addresses = self.extract_entries_from_string(instance.get(rx_address, None), [])
+        ports = self.extract_entries_from_string(instance.get("rx_ports", None), [])
+        return addresses, list(map(int, ports))
 
-    def describe_missing_data_path(self, frame_receivers, receivers, fp_connected):
-        """Return a warning naming FRs left out of farm mode and FPs not connected, or "".
+    def frame_receiver_lut_inputs(self, frame_receivers):
+        """Return {index: (addresses, ports)} for every frame receiver with a config.
+
+        The fr adapter keeps the last config of a FR that has stopped, so stopped FRs are
+        included: the LUTs then don't depend on which FRs are running (each lane can only
+        reach FRs on its own network, so the LUTs can't simply be rebuilt around a missing
+        one). Acquisition is refused while any FR is disconnected (prepare_odin). Only a FR
+        never connected since odin-control started has no config (None) and is left out.
+        """
+        inputs = {}
+        for index, instance in enumerate(frame_receivers):
+            if isinstance(instance, dict):
+                addresses, ports = self.frame_receiver_interfaces(instance)
+                inputs[index] = (tuple(addresses), tuple(ports))
+        return inputs
+
+    def describe_missing_data_path(self, frame_receivers, fr_connected, fp_connected):
+        """Return a warning naming FRs and FPs not connected, or "".
 
         Every client in the fr/fp adapters' configuration is expected. A FR is named by its
         index, with its rx address when the adapter has a (possibly cached) config for it.
+        Connection flags that aren't False (e.g. status unavailable) aren't reported.
         """
         missing_frs = []
         for index, instance in enumerate(frame_receivers):
-            if index not in receivers:
+            stopped = index < len(fr_connected) and fr_connected[index] is False
+            if instance is None:
+                # Never connected: not in the LUTs until Initialise after it connects
+                missing_frs.append(f"{index} (no config yet, Initialise once it connects)")
+            elif stopped:
                 address = instance.get("rx_address") if isinstance(instance, dict) else None
                 missing_frs.append(f"{index} ({address})" if address else f"{index}")
         missing_fps = [str(index) for index, connected in enumerate(fp_connected) if connected is False]
@@ -727,23 +742,43 @@ class HexitecFem():
         if missing_fps:
             parts.append(f"FP(s) {', '.join(missing_fps)} not connected")
         return (f"Data path incomplete: {'; '.join(parts)}. "
-                "Restart them and Initialise before acquiring")
+                "Restart them before acquiring")
+
+    def check_lane_luts(self, ips1, ips2):
+        """Raise HexitecFemError unless both lanes' LUTs have the same number of entries (>0).
+
+        One NOF_LUT_MODE_ENTRIES applies to both lanes, so unequal LUTs leave a lane stepping
+        through entries never written, and an empty one makes a zero-length RDMA write that
+        times out (HEX-52).
+        """
+        if not ips1 or len(ips1) != len(ips2):
+            raise HexitecFemError(f"Farm Mode: lane LUTs have {len(ips1)} and {len(ips2)} entries; "
+                                  "both lanes need the same number, at least one")
 
     def check_farm_mode_receivers(self, action):
-        """Refuse to action if the farm mode LUTs leave out any frame receiver.
+        """Refuse to action if the farm mode LUTs don't match the frame receivers' configs.
 
-        The LUTs are built at Connect/Initialise from the FRs connected then. A FR restarted
-        since is connected (so prepare_odin passes) but gets no data until Initialise
-        rebuilds the LUTs. Skipped until farm mode has been set up.
+        The LUTs are built at Connect/Initialise from each FR's (possibly cached) config. A
+        FR never connected until after that isn't in them, and a FR restarted with a
+        different config no longer matches them; either needs Initialise to rebuild the
+        LUTs. Called once prepare_odin has checked every FR is connected. Skipped until farm
+        mode has been set up.
         """
         if self.farm_mode_receivers is None:
             return
-        fr_connected = self.parent.daq.get_connection_status("fr")
-        excluded = [str(index) for index in range(len(fr_connected))
-                    if index not in self.farm_mode_receivers]
+        current = self.frame_receiver_lut_inputs(self.parent.daq.get_adapter_config("fr"))
+        fr_count = len(self.parent.daq.get_connection_status("fr"))
+        excluded = [str(index) for index in range(fr_count) if index not in self.farm_mode_receivers]
+        changed = [str(index) for index, inputs in self.farm_mode_receivers.items()
+                   if index in current and current[index] != inputs]
+        problems = []
         if excluded:
-            error = (f"Can't {action}, farm mode LUTs exclude FR(s) {', '.join(excluded)}; "
-                     "Initialise to include them")
+            problems.append(f"exclude FR(s) {', '.join(excluded)}")
+        if changed:
+            problems.append(f"don't match the current config of FR(s) {', '.join(changed)}")
+        if problems:
+            error = (f"Can't {action}, farm mode LUTs {' and '.join(problems)}; "
+                     "Initialise to rebuild them")
             self.flag_error(error, "")
             raise ParameterTreeError(error)
 
@@ -769,27 +804,19 @@ class HexitecFem():
             logging.exception("Resending FP configuration failed")
             self.flag_error("Resending FP configuration failed", str(e))
 
-    def extract_frame_receiver_interfaces(self, frame_receivers, connected=None):
+    def extract_frame_receiver_interfaces(self, frame_receivers):
         """Extract frame receiver addresses and ports from the frame receivers list.
 
-        Only the frame receivers chosen by select_frame_receivers() are included.
-        Raises HexitecFemError if no frame receiver remains.
+        Includes every FR with a config (see frame_receiver_lut_inputs), in order.
+        Raises HexitecFemError if there are none.
         """
-        # Extract IP address from rx_address entries, unless EPAC operating mode,
-        #  then extract from rx_address_list entries
-        rx_address = "rx_address"
-        if self.parent.operating_mode == "EPAC":
-            rx_address = "rx_address_list"
         addresses = []
         ports = []
-        for index in self.select_frame_receivers(frame_receivers, connected):
-            instance = frame_receivers[index]
-            addresses = self.extract_entries_from_string(instance.get(rx_address, None), addresses)
-            ports = self.extract_entries_from_string(instance.get("rx_ports", None), ports)
+        for fr_addresses, fr_ports in self.frame_receiver_lut_inputs(frame_receivers).values():
+            addresses.extend(fr_addresses)
+            ports.extend(fr_ports)
         if not addresses:
-            raise HexitecFemError("Farm Mode: no connected frame receivers")
-        # Convert ports from list of strings, to list of integers
-        ports = list(map(int, ports))
+            raise HexitecFemError("Farm Mode: no frame receiver configs available")
         return addresses, ports
 
     def extract_entries_from_string(self, comma_separated_string, list_of_entries):
