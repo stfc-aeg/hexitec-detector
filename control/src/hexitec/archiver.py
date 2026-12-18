@@ -137,6 +137,9 @@ class Archiver():
     # Thread executor used for background tasks
     executor = futures.ThreadPoolExecutor(max_workers=1)
 
+    # Pause (s) after an unexpected error in the worker thread, so a persistent fault doesn't spin
+    WORKER_ERROR_PAUSE = 1.0
+
     def __init__(self, options):
         """Initialise the Archiver object.
 
@@ -145,9 +148,13 @@ class Archiver():
         """
         # Parse options
         self.local_dir = options.get('local_dir', "/")
+        # The persistent queue's files go in their own directory if one is configured, so a
+        # problem with the destination (local_dir) doesn't also stop files being queued
+        self.queue_dir = options.get('queue_dir', self.local_dir)
         self.bandwidth_limit = options.get('bandwidth_limit', None)
         self.remove_source_files = bool(options.get('remove_source_files', None))
         logging.debug(f"Configuration: local_dir={self.local_dir}, bandwidth_limit={self.bandwidth_limit}")
+        logging.debug(f"Configuration: queue_dir={self.queue_dir}")
         logging.debug(f"Configuration: remove_source_files={self.remove_source_files}")
 
         # Store initialisation time
@@ -171,7 +178,7 @@ class Archiver():
         self.transfer_progress = ""
         self.archiving_in_progress = False
         # Persistent Queue
-        self.queue = Queue(self.local_dir)
+        self.queue = Queue(self.queue_dir)
         self.qsize = self.queue.qsize
 
         # Store all information in a parameter tree
@@ -183,6 +190,7 @@ class Archiver():
             'last_message_timestamp': (lambda: self.last_message_timestamp, self.get_log_messages),
             'local_dir': (lambda: self.local_dir, self.set_local_dir),
             'log_messages': (lambda: self.log_messages, None),
+            'queue_dir': (lambda: self.queue_dir, None),
             'odin_version': version_info,
             'remove_source_files': (lambda: self.remove_source_files, None),
             'server_uptime': (self.get_server_uptime, None),
@@ -227,16 +235,19 @@ class Archiver():
                 time.sleep(0.1)
             else:
                 # logging.debug(f"DEBUG: File(s) in Q = ({self.queue.qsize()})")
-                self.archive_files()
+                try:
+                    self.archive_files()
+                except Exception as e:
+                    # Keep the thread alive: if it exits, nothing drains the queue until the
+                    # archiver is restarted
+                    self.flag_error("Archiving failed unexpectedly, carrying on", e)
+                    self.archiving_in_progress = False
+                    self.status = "Error"
+                    time.sleep(self.WORKER_ERROR_PAUSE)
         self.status = "Halted"
 
     def archive_files(self, msg=None):
         """Execute archiving of files onto local dir."""
-        # 3 different possible rsync errors when archiver shutting down:
-        # rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20)
-        # rsync error: unexplained error (code 255)
-        # rsync error: <No description>  (code -9)
-
         self.archiving_in_progress = True
         logging.debug("Transferring file(s)..")
         local_dir = self.local_dir
@@ -244,20 +255,20 @@ class Archiver():
         files_archived_this_time = 0
         options = '-aP'
         resume = '--append'
-        while not self.queue.empty():
+        while self.background_task_enable and not self.queue.empty():
             full_path = self.queue.get()
             try:
                 server, file = full_path.split(":")
-            except ValueError:
+            except (ValueError, AttributeError):
                 self.flag_error(f"Unexpected Queue item: {full_path}")
-                self.queue.task_done()
+                self._task_done()
                 continue
 
             if self.is_server_accessible(server):
                 self.flag_error(f"Node {server} unreachable, skipped file {file}")
                 files_failed_this_time += 1
                 self.number_files_failed += 1
-                self.queue.task_done()
+                self._task_done()
                 continue
 
             r_cmd = ['rsync', options, resume, f'{server}:{file}', local_dir]
@@ -268,8 +279,10 @@ class Archiver():
             logging.debug(f"Transferring from {server} file {file}")
             bOK, errors, rc = self.execute_rsync_command(r_cmd)
             # logging.debug(f" DEBUG rsync completed; bOK: {bOK} errors: {errors} rc: {rc}")
-            # Was process shutdown or killed?
-            if (rc == 255) or (rc == -9) or (rc == 20):
+            # Was rsync killed by stop_background_tasks()? Decided by the flag rather than
+            # rsync's return code: code 255 also means an ssh failure, which used to halt the
+            # worker for good
+            if not bOK and not self.background_task_enable:
                 # Put current entry back into the queue to prevent partial transfer
                 self.queue.put(full_path)
                 self.background_task_enable = False
@@ -288,12 +301,25 @@ class Archiver():
                 files_failed_this_time += 1
                 self.number_files_failed += 1
             # Once rsync transfer completed, persist the change in the queue (item dequeued):
-            self.queue.task_done()
+            self._task_done()
         logging.debug(f"Archiving completed, {files_archived_this_time} file(s) archived.")
         if files_failed_this_time:
             logging.warning(f"Couldn't archive {files_failed_this_time} file(s).")
         self.archiving_in_progress = False
         self.status = "Idle"
+
+    def _task_done(self):
+        """Mark the current queue item done, tolerating persistqueue's task count being short.
+
+        persistqueue counts unfinished items separately from the queue size. If put() failed
+        while saving the queue state, the item is queued but not counted (see
+        set_files_to_archive), and task_done() raises ValueError for it. Uncaught, that ended
+        the worker thread.
+        """
+        try:
+            self.queue.task_done()
+        except ValueError as e:
+            logging.warning(f"Queue task count out of step ({e}), carrying on")
 
     def is_server_accessible(self, server):
         """Ping server to determine if it exists.
@@ -417,13 +443,26 @@ class Archiver():
         """Syntax of 'server:/path/to.h5' describing server and file to be queued."""
         try:
             server, file = full_path.split(":")
-            self.queue.put(full_path)
-            self.q_size = self.queue.qsize()
-            logging.debug(f"Received server {server} file {file}. Queue is {self.q_size} file(s)")
         except ValueError:
             error = f"Cannot parse '{full_path}', syntax should be 'server:/path/to.h5'"
             self.flag_error(error)
             raise ValueError(error)
+        size_before = self.queue.qsize()
+        try:
+            self.queue.put(full_path)
+        except OSError as e:
+            # persistqueue adds the item in memory before saving the queue state to disk, so a
+            # failure may or may not have queued it
+            if self.queue.qsize() > size_before:
+                self.flag_error(f"Queued {full_path} but couldn't save the queue in "
+                                f"{self.queue_dir} ({e}); it will be lost if the archiver "
+                                "restarts before transferring it")
+                return
+            error = f"Couldn't queue {full_path} in {self.queue_dir}: {e}"
+            self.flag_error(error)
+            raise ArchiverError(error)
+        self.q_size = self.queue.qsize()
+        logging.debug(f"Received server {server} file {file}. Queue is {self.q_size} file(s)")
 
     def map_virtual_datasets(self, filename):
         """Map real datasets into set of virtual datasets."""

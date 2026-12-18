@@ -4,7 +4,9 @@ Test Cases for the archiver in hexitec.archiver.
 Christian Angelsen, STFC Detector Systems Software Group
 """
 
+import os
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -88,7 +90,10 @@ class TestArchiver(unittest.TestCase):
 
     def setUp(self):
         options = {'local_dir': '/tmp'}
-        self.archiver = Archiver(options)
+        # No real worker thread: it would race the tests that swap in a mock queue and drive
+        # archive_files() directly
+        with patch.object(Archiver, 'start_background_tasks'):
+            self.archiver = Archiver(options)
 
     def tearDown(self):
         self.archiver.stop_background_tasks()
@@ -319,7 +324,13 @@ class TestArchiver(unittest.TestCase):
     def test_archive_files_rsync_interrupted_negative_rc(self, mock_is_server_accessible,
                                                          mock_execute_rsync_command):
         mock_is_server_accessible.return_value = 0
-        mock_execute_rsync_command.return_value = (False, ['error'], -9)
+
+        def killed_by_shutdown(cmd):
+            # stop_background_tasks() clears the flag, then kills rsync
+            self.archiver.background_task_enable = False
+            return (False, ['error'], -9)
+
+        mock_execute_rsync_command.side_effect = killed_by_shutdown
         self.archiver.queue = MagicMock()
         full_path = 'server:/path/to/file.h5'
         self.archiver.queue.get.return_value = full_path
@@ -330,6 +341,151 @@ class TestArchiver(unittest.TestCase):
         self.archiver.queue.put.assert_called_once_with(full_path)
         self.assertFalse(self.archiver.background_task_enable)
         self.assertFalse(self.archiver.archiving_in_progress)
+
+    @patch('hexitec.archiver.Archiver.execute_rsync_command')
+    @patch('hexitec.archiver.Archiver.is_server_accessible')
+    def test_archive_files_rc_255_without_shutdown_is_a_failed_transfer(
+            self, mock_is_server_accessible, mock_execute_rsync_command):
+        """An ssh failure (code 255) fails that file; it no longer halts the worker for good."""
+        mock_is_server_accessible.return_value = 0
+        mock_execute_rsync_command.return_value = (False, ['ssh: connect failed'], 255)
+        self.archiver.queue = MagicMock()
+        self.archiver.queue.get.return_value = 'server:/path/to/file.h5'
+        self.archiver.queue.empty.side_effect = [False, True]
+        self.archiver.archive_files()
+        self.archiver.queue.put.assert_not_called()
+        self.assertTrue(self.archiver.background_task_enable)
+        self.assertEqual(self.archiver.number_files_failed, 1)
+        self.assertEqual(self.archiver.status, "Idle")
+
+    @patch('hexitec.archiver.Archiver.execute_rsync_command')
+    @patch('hexitec.archiver.Archiver.is_server_accessible')
+    def test_archive_files_stops_between_files_on_shutdown(self, mock_is_server_accessible,
+                                                           mock_execute_rsync_command):
+        mock_is_server_accessible.return_value = 0
+
+        def transfer_then_shutdown(cmd):
+            self.archiver.background_task_enable = False
+            return (True, [], 0)
+
+        mock_execute_rsync_command.side_effect = transfer_then_shutdown
+        self.archiver.queue = MagicMock()
+        self.archiver.queue.get.return_value = 'server:/path/to/file_000000.h5'
+        # Two files queued; bounded so a regression fails rather than hangs
+        self.archiver.queue.empty.side_effect = [False, False, True]
+        self.archiver.archive_files()
+        mock_execute_rsync_command.assert_called_once()
+        self.archiver.queue.put.assert_not_called()
+
+    @patch('hexitec.archiver.Archiver.execute_rsync_command')
+    @patch('hexitec.archiver.Archiver.is_server_accessible')
+    def test_archive_files_tolerates_task_done_count_out_of_step(self, mock_is_server_accessible,
+                                                                 mock_execute_rsync_command):
+        mock_is_server_accessible.return_value = 0
+        mock_execute_rsync_command.return_value = (True, [], 0)
+        self.archiver.queue = MagicMock()
+        self.archiver.queue.get.return_value = 'server:/path/to/file_000000.h5'
+        self.archiver.queue.empty.side_effect = [False, True]
+        self.archiver.queue.task_done.side_effect = ValueError("task_done() called too many times.")
+        self.archiver.archive_files()
+        self.assertEqual(self.archiver.number_files_archived, 1)
+        self.assertEqual(self.archiver.status, "Idle")
+
+    @patch('hexitec.archiver.Archiver.archive_files')
+    @patch('hexitec.archiver.time.sleep')
+    def test_background_worker_survives_archive_files_exception(self, mock_sleep,
+                                                                mock_archive_files):
+        self.archiver.queue = MagicMock()
+        self.archiver.queue.qsize.return_value = 1
+        calls = [0]
+
+        def fail_then_stop(*args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise RuntimeError("boom")
+            self.archiver.background_task_enable = False
+
+        mock_archive_files.side_effect = fail_then_stop
+        self.archiver.background_worker()
+        self.assertEqual(mock_archive_files.call_count, 2)
+        mock_sleep.assert_called_once_with(Archiver.WORKER_ERROR_PAUSE)
+        self.assertIn("Archiving failed unexpectedly, carrying on: boom",
+                      self.archiver.errors_history[-1][1])
+        self.assertFalse(self.archiver.archiving_in_progress)
+        self.assertEqual(self.archiver.status, "Halted")
+
+    def test_set_files_to_archive_reports_queue_write_failure(self):
+        """Nothing was queued: raise ArchiverError, which the adapter returns as a 400."""
+        self.archiver.queue = MagicMock()
+        self.archiver.queue.qsize.return_value = 0
+        self.archiver.queue.put.side_effect = PermissionError(13, "Permission denied")
+        with self.assertRaises(ArchiverError) as cm:
+            self.archiver.set_files_to_archive('server:/path/to/file.h5')
+        self.assertIn("Couldn't queue server:/path/to/file.h5 in /tmp", str(cm.exception))
+        self.assertIn("Couldn't queue", self.archiver.errors_history[-1][1])
+
+    def test_set_files_to_archive_reports_unsaved_queue_state(self):
+        """Queued in memory but the queue state wasn't saved: warn, don't refuse."""
+        self.archiver.queue = MagicMock()
+        self.archiver.queue.qsize.side_effect = [0, 1]
+        self.archiver.queue.put.side_effect = PermissionError(13, "Permission denied")
+        self.archiver.set_files_to_archive('server:/path/to/file.h5')
+        self.assertIn("lost if the archiver restarts", self.archiver.errors_history[-1][1])
+
+    def test_put_queue_write_failure_returns_400(self):
+        adapter = ArchiverAdapter(local_dir='/tmp')
+        try:
+            adapter.archiver.queue = MagicMock()
+            adapter.archiver.queue.qsize.return_value = 0
+            adapter.archiver.queue.put.side_effect = PermissionError(13, "Permission denied")
+            request = Mock(headers={'Accept': 'application/json',
+                                    'Content-Type': 'application/json'},
+                           body='{"files_to_archive": "server:/path/to/file.h5"}')
+            response = adapter.put('', request)
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("Couldn't queue", response.data['error'])
+        finally:
+            adapter.archiver.stop_background_tasks()
+
+    @patch('hexitec.archiver.Archiver.execute_rsync_command')
+    @patch('hexitec.archiver.Archiver.is_server_accessible')
+    def test_unsaved_queue_state_does_not_stop_archiving(self, mock_is_server_accessible,
+                                                         mock_execute_rsync_command):
+        """The hdaq failure: a put() whose state save fails leaves the task count short.
+
+        With a real queue, the item is still transferred, and task_done() for it no longer
+        raises out of archive_files (which ended the worker thread).
+        """
+        mock_is_server_accessible.return_value = 0
+        mock_execute_rsync_command.return_value = (True, [], 0)
+        with tempfile.TemporaryDirectory() as queue_dir:
+            archiver = Archiver({'local_dir': '/tmp', 'queue_dir': queue_dir})
+            archiver.stop_background_tasks()
+            archiver.background_task.join()
+            archiver.background_task_enable = True
+            with patch('persistqueue.queue.tempfile.mkstemp',
+                       side_effect=PermissionError(13, "Permission denied")):
+                archiver.set_files_to_archive('server:/path/to/file_000000.h5')
+            archiver.archive_files()
+            self.assertEqual(archiver.number_files_archived, 1)
+            self.assertEqual(archiver.queue.qsize(), 0)
+            self.assertEqual(archiver.status, "Idle")
+            archiver.background_task_enable = False
+
+    def test_queue_dir_option(self):
+        with tempfile.TemporaryDirectory() as local_dir, \
+                tempfile.TemporaryDirectory() as queue_dir:
+            archiver = Archiver({'local_dir': local_dir, 'queue_dir': queue_dir})
+            try:
+                self.assertEqual(archiver.get('queue_dir')['queue_dir'], queue_dir)
+                self.assertTrue(os.listdir(queue_dir))
+                self.assertEqual(os.listdir(local_dir), [])
+            finally:
+                archiver.stop_background_tasks()
+                archiver.background_task.join()
+
+    def test_queue_dir_defaults_to_local_dir(self):
+        self.assertEqual(self.archiver.queue_dir, '/tmp')
 
     def test_get_log_messages_with_last_message_timestamp(self):
         # Prepare errors_history with timestamps
