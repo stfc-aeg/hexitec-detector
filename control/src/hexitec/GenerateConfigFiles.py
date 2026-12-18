@@ -8,6 +8,13 @@ import logging
 import os
 from collections import OrderedDict
 
+# FP file writer's close file timeout (ms). Once the last frame is written but some are
+# missing, the writer waits this long for them (restarting on each frame written) before
+# closing the file. The FR releases incomplete frames frame_timeout_ms (1000 ms in every
+# deploy) after their first packet, so this must be longer, or they arrive after the file
+# closed and are discarded. odin-data's default is 0: close at once.
+HDF_CLOSE_FILE_TIMEOUT_MS = 2000
+
 
 class GenerateConfigFiles():
     """Accepts Parameter tree from hexitecDAQ's "/config" branch to generate json file."""
@@ -390,6 +397,7 @@ class GenerateConfigFiles():
                 {
                     "hdf":
                     {
+                        "timeout_timer_period": %d,''' % HDF_CLOSE_FILE_TIMEOUT_MS + '''
                         "master": "%s",''' % self.master_dataset + '''
                         "dataset":
                         {'''

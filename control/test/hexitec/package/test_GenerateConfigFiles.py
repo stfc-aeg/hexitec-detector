@@ -4,7 +4,7 @@ Test Cases for GenerateConfigFiles class.
 Christian Angelsen, STFC Detector Systems Software Group
 """
 
-from hexitec.GenerateConfigFiles import GenerateConfigFiles
+from hexitec.GenerateConfigFiles import GenerateConfigFiles, HDF_CLOSE_FILE_TIMEOUT_MS
 
 import unittest
 import pytest
@@ -258,6 +258,13 @@ class TestObject(unittest.TestCase):
                                       {'frame_frequency': 0, 'per_second': 1,
                                        'live_view_socket_addr': 'tcp://127.0.0.1:5021',
                                        'dataset_name': 'summed_spectra'}}
+
+            # FP file writer waits longer than the FR's incomplete frame timeout (1000 ms)
+            hdf_configs = [entry['hdf'] for entry in d['value']
+                           if 'hdf' in entry and 'master' in entry['hdf']]
+            assert len(hdf_configs) == 1
+            assert hdf_configs[0]['timeout_timer_period'] == HDF_CLOSE_FILE_TIMEOUT_MS
+            assert HDF_CLOSE_FILE_TIMEOUT_MS > 1000
 
             assert execute_string_without_cr == '{"index":"_tmp_store.json"}'
 
