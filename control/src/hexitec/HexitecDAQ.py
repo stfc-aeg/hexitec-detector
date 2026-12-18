@@ -368,6 +368,9 @@ class HexitecDAQ():
         """Turn on File Writing."""
         self.frames_processed = 0
         self.frames_received = 0
+        # Clear any stop request left from the previous acquisition
+        self.shutdown_processing = False
+        self.processing_interruptable = False
         self.frame_start_acquisition = 0
         self.number_frames = number_frames
         self.frames_expected = self.number_frames

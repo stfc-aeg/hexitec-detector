@@ -473,6 +473,15 @@ class TestDAQ(unittest.TestCase):
             instance = mock_loop.instance()
             instance.call_later.assert_called_with(0.3, self.test_daq.daq.acquisition_check_loop)
 
+    def test_prepare_daq_clears_stale_shutdown_request(self):
+        """Test a stop request left from the previous acquisition can't end the next one."""
+        with patch("hexitec.HexitecDAQ.IOLoop"):
+            self.test_daq.daq.shutdown_processing = True
+            self.test_daq.daq.processing_interruptable = True
+            self.test_daq.daq.prepare_daq(10)
+            assert self.test_daq.daq.shutdown_processing is False
+            assert self.test_daq.daq.processing_interruptable is False
+
     def test_prepare_odin_fr_disconnected(self):
         """Test function raises Exception if fr(s) disconnected."""
         new_fr_data = {

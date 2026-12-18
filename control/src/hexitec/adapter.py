@@ -360,6 +360,9 @@ class Hexitec():
         # Poll FEM acquisition & health status
         self.poll_fem()
 
+        # End the acquisition if processing stalled (e.g. frames lost to dropped packets)
+        self.check_daq_watchdog()
+
         if self.archiver_configured:
             # Check archiver running?
             self.check_archiver_running()
@@ -478,6 +481,28 @@ class Hexitec():
 
     def _get_leak_error(self):
         return self.leak_error
+
+    def check_daq_watchdog(self):
+        """End processing if it has stalled after the FEM finished sending.
+
+        If frames never reach the plugin the DAQ counts (e.g. the FP file writer stopped before
+        late, incomplete frames arrived, or the FR dropped whole frames), frames_processed stops
+        short of number_frames. Once processing_interruptable is set (FEM done), the DAQ
+        refreshes processing_timestamp whenever frames_processed advances. If it hasn't
+        advanced for daq_idle_timeout seconds, tell the DAQ to finish with what it has.
+        Lost frames are expected now and then, so this is a warning, not an error.
+        """
+        daq = self.daq
+        if not (daq.in_progress and daq.processing_interruptable) or daq.shutdown_processing:
+            return
+        idle_time = time.time() - daq.processing_timestamp
+        if idle_time > self.daq_idle_timeout:
+            self.shutdown_processing()
+            logging.warning("DAQ processing stalled for %.1f s; processed %s of %s frames, "
+                            "finishing acquisition (packet loss?)",
+                            idle_time, daq.frames_processed, daq.number_frames)
+            self.fem._set_status_message(f"Processed {daq.frames_processed} of {daq.number_frames} "
+                                         "frames, some packet(s) lost")
 
     def shutdown_processing(self):
         """Stop processing in DAQ."""

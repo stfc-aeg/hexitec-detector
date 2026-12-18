@@ -11,6 +11,7 @@ from json.decoder import JSONDecodeError
 import unittest
 import pytest
 import os
+import time
 
 from unittest.mock import Mock, MagicMock, patch, mock_open
 
@@ -483,6 +484,56 @@ class TestDetector(unittest.TestCase):
             assert self.test_adapter.detector.status_error == "Leak Detector unreachable!"
             self.test_adapter.detector.fem.create_iso_timestamp.assert_called()
             self.test_adapter.detector._set_leak_error.assert_called()
+
+    def _stalled_daq(self, idle_time):
+        """Configure the mock DAQ as processing, FEM done, idle for idle_time seconds."""
+        detector = self.test_adapter.detector
+        detector.daq.configure_mock(in_progress=True, processing_interruptable=True,
+                                    shutdown_processing=False, frames_processed=998,
+                                    number_frames=1000,
+                                    processing_timestamp=time.time() - idle_time)
+        return detector
+
+    def test_check_daq_watchdog_ends_stalled_processing(self):
+        """Test processing stalled beyond daq_idle_timeout (e.g. packet loss) is ended."""
+        detector = self._stalled_daq(idle_time=10)
+        detector.fem.flag_error = Mock()
+        with patch("logging.warning") as mock_log:
+            detector.check_daq_watchdog()
+        assert detector.daq.shutdown_processing is True
+        mock_log.assert_called_once()
+        detector.fem._set_status_message.assert_called_with(
+            "Processed 998 of 1000 frames, some packet(s) lost")
+        # Lost frames are expected now and then: not an error
+        detector.fem.flag_error.assert_not_called()
+
+    def test_check_daq_watchdog_waits_within_timeout(self):
+        """Test processing that advanced recently isn't ended."""
+        detector = self._stalled_daq(idle_time=1)
+        detector.check_daq_watchdog()
+        assert detector.daq.shutdown_processing is False
+
+    def test_check_daq_watchdog_ignores_until_fem_done(self):
+        """Test the watchdog does nothing while the FEM still sends (not interruptable)."""
+        detector = self._stalled_daq(idle_time=10)
+        detector.daq.processing_interruptable = False
+        detector.check_daq_watchdog()
+        assert detector.daq.shutdown_processing is False
+
+    def test_check_daq_watchdog_ignores_when_no_acquisition(self):
+        """Test the watchdog does nothing when no acquisition is in progress."""
+        detector = self._stalled_daq(idle_time=10)
+        detector.daq.in_progress = False
+        detector.check_daq_watchdog()
+        assert detector.daq.shutdown_processing is False
+
+    def test_check_daq_watchdog_fires_once(self):
+        """Test the watchdog doesn't repeat while the DAQ is already shutting down."""
+        detector = self._stalled_daq(idle_time=10)
+        detector.daq.shutdown_processing = True
+        with patch("logging.warning") as mock_log:
+            detector.check_daq_watchdog()
+        mock_log.assert_not_called()
 
     def test_detector_shutdown_processing_correct(self):
         """Test function shuts down processing."""
